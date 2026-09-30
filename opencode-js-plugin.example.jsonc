@@ -1,0 +1,72 @@
+// Copy to ~/.config/opencode/opencode-js-plugin.jsonc
+// (Windows: C:\Users\<you>\.config\opencode\opencode-js-plugin.jsonc)
+{
+  "telegram": {
+    // From @BotFather.
+    "bot_token": "123456789:AAxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+
+    // Forum supergroup (Topics enabled). The bot must be an admin with "Manage Topics".
+    "chat_id": "-1001234567890",
+
+    // Required. Only these Telegram users can send prompts, press buttons or run commands.
+    "allowed_user_ids": [123456789],
+
+    // Kill switch: false turns the whole bridge off (no polling, no notifications, no remote control).
+    "enabled": true,
+
+    // true = start with notifications muted; /telegram-resume in opencode turns them on.
+    // Remote control from Telegram keeps working while muted.
+    "start_paused": false,
+
+    // Turn individual notification kinds off.
+    "notify": {
+      "finished": true,
+      "errors": true,
+      "permissions": true,
+      "questions": true
+    }
+  },
+
+  // Optional. Remove this section if you don't use RunPod.
+  "runpod": {
+    // RunPod console -> Settings -> API Keys (read/write). Env OPENCODE_RUNPOD_API_KEY overrides it.
+    "api_key": "rpa_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+
+    // Stop pods after this many minutes without model use (0 = never). You get a warning 5 min before.
+    "idle_stop_minutes": 30,
+
+    // "stop" keeps the disk (cheap, resumable, same URL); "terminate" deletes the pod
+    // (pods adopted with /pod_use are only ever stopped).
+    "idle_action": "stop",
+
+    // Warn if the model server is not answering this long after starting the pod;
+    // if it still isn't, the pod is stopped idle_stop_minutes later.
+    "ready_timeout_minutes": 20,
+
+    "profiles": {
+      // /pod_start qwen (the first profile is the default).
+      "qwen": {
+        // The provider in opencode's config whose requests should go to this pod.
+        "provider_id": "runpod",
+        // Model to switch a session to with "Use in this session".
+        "model_id": "HauhauCS/Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-MTP-GGUF",
+        // HTTP port of the model server inside the pod (llama.cpp: --port 8000).
+        "port": 8000,
+
+        // What to rent: RunPod's own create-pod fields (https://docs.runpod.io/api-reference/pods/POST/pods).
+        // A template (/pod_templates lists yours) is the easiest way to reuse your image, start command and env.
+        "pod": {
+          "templateId": "your-template-id",
+          "gpuTypeIds": ["NVIDIA GeForce RTX 4090", "NVIDIA RTX A6000"],
+          "gpuCount": 1,
+          "cloudType": "SECURE",
+          "containerDiskInGb": 60
+          // "networkVolumeId": "...", "dataCenterIds": ["EU-RO-1"]   // keep the model on a network volume
+        }
+      }
+    }
+  },
+
+  // debug | info | warn | error. Log: ~/.local/share/opencode-js-plugin/plugin.log
+  "log_level": "info"
+}

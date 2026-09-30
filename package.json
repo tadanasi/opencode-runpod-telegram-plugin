@@ -1,0 +1,15 @@
+{
+  "name": "opencode-js-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Personal opencode v2 plugin in plain JavaScript: Telegram bridge and RunPod pod control. Zero dependencies.",
+  "type": "module",
+  "main": "index.js",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "license": "MIT"
+}
