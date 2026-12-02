@@ -254,37 +254,87 @@ export function clock(start = Date.parse("2026-09-30T10:00:00Z")) {
   return c;
 }
 
+/** Fields Runpod v2 accepts in a create-pod body (it refuses others with 422). */
+const CREATE_POD_FIELDS = new Set([
+  "name", "args", "cmd", "entrypoint", "disk", "env", "image", "ports", "registry", "cloud", "cpu", "dataCenterIds",
+  "globalNetworking", "gpu", "mounts", "startJupyter", "startSsh", "templateId", "queue",
+]);
+const TITLES = {
+  400: "Bad Request", 402: "Payment Required", 403: "Forbidden", 404: "Not Found", 409: "Conflict",
+  422: "Unprocessable Entity", 429: "Too Many Requests", 500: "Internal Server Error", 503: "Service Unavailable", 504: "Gateway Timeout",
+};
+
 /**
- * Fake RunPod: the REST API at rest.runpod.io plus each pod's proxy host (health checks).
- * `fail` queues error responses (status 0 = network error); `override` replaces the
- * handler of one endpoint until removed.
+ * Fake Runpod: the REST API v2 at api.runpod.io plus each pod's proxy host (health
+ * checks). Like v2 it wraps and cursor-paginates lists (`pageSize` shrinks the pages),
+ * refuses unknown create fields (422), places one GPU type per pod (types in
+ * `unavailable` answer 400), changes state through POST /pods/<id>/action and answers
+ * errors as RFC 9457 problems. `fail` queues error responses (status 0 = network
+ * error); `override` replaces the handler of one endpoint until removed. Actions are
+ * keyed "POST /pods/<id>/action:<action>".
  */
 export function fakeRunPod(time = clock()) {
   const pods = new Map();
   const templates = new Map([
-    ["tpl123", { id: "tpl123", name: "llama.cpp", imageName: "ghcr.io/ggml-org/llama.cpp:server-cuda", ports: ["8000/http"], env: {}, isServerless: false }],
+    ["tpl123", { id: "tpl123", name: "llama.cpp", image: "ghcr.io/ggml-org/llama.cpp:server-cuda", ports: ["8000/http"], env: {}, serverless: false }],
   ]);
   const health = new Map();
   const calls = [];
   const failures = new Map();
   const overrides = new Map();
+  const unavailable = new Set();
   let counter = 0;
   const json = (body, status = 200) =>
     new Response(body === null ? null : JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  const problem = (status, detail, errors) =>
+    new Response(JSON.stringify({ title: TITLES[status] ?? "Error", status, detail, ...(errors ? { errors } : {}) }), {
+      status,
+      headers: { "content-type": "application/problem+json" },
+    });
   const makePod = (overrides = {}) => {
     counter += 1;
+    const now = new Date(time.now).toISOString();
     const pod = {
       id: `pod${String(counter).padStart(6, "0")}x`,
       name: "my pod",
-      desiredStatus: "RUNNING",
-      costPerHr: 0.69,
-      gpu: { id: "NVIDIA GeForce RTX 4090", displayName: "RTX 4090", count: 1 },
-      lastStartedAt: new Date(time.now).toISOString(),
+      status: "RUNNING",
+      cost: 0.69,
+      gpu: { id: "NVIDIA GeForce RTX 4090", count: 1, vcpuCount: 16, memory: 62 },
+      image: "ghcr.io/ggml-org/llama.cpp:server-cuda",
+      ports: ["8000/http"],
+      env: {},
+      mounts: {},
+      cloud: "SECURE",
+      runtime: null,
+      createdAt: now,
+      startedAt: now,
       ...overrides,
     };
     pods.set(pod.id, pod);
     return pod;
   };
+  const fake = { pageSize: 1000 };
+
+  function page(list, key, target) {
+    const size = Math.min(Number(target.searchParams.get("limit") ?? 1000), fake.pageSize);
+    const cursor = target.searchParams.get("cursor");
+    const offset = cursor === null ? 0 : Number(cursor.replace(/^c/, ""));
+    const hasNextPage = offset + size < list.length;
+    return json({ [key]: list.slice(offset, offset + size), pagination: { hasNextPage, nextCursor: hasNextPage ? `c${offset + size}` : null } });
+  }
+
+  function createPod(body) {
+    const unknown = Object.keys(body ?? {}).filter((key) => !CREATE_POD_FIELDS.has(key));
+    if (unknown.length > 0) return problem(422, "request body has an error", unknown.map((key) => `additional properties '${key}' not allowed`));
+    if (typeof body.name !== "string") return problem(422, "request body has an error", ["property 'name' is missing"]);
+    if (body.gpu && typeof body.gpu.id !== "string") return problem(422, "request body has an error", ["gpu.id: value must be a string"]);
+    if (!body.image && !body.templateId) return problem(400, "image is required unless templateId is set");
+    if (Boolean(body.gpu) === Boolean(body.cpu)) return problem(400, "exactly one of gpu or cpu must be set");
+    if (body.templateId && !templates.has(body.templateId)) return problem(404, "template not found");
+    if (body.gpu && unavailable.has(body.gpu.id)) return problem(400, "There are no longer any instances available with the requested specifications");
+    const gpu = body.gpu ? { id: body.gpu.id, count: body.gpu.count ?? 1, vcpuCount: 16, memory: 62 } : undefined;
+    return json(makePod({ name: body.name, status: "PROVISIONING", gpu, cpu: body.cpu, ports: body.ports ?? [] }), 201);
+  }
 
   async function fetch(url, init = {}) {
     const target = new URL(url);
@@ -294,54 +344,62 @@ export function fakeRunPod(time = clock()) {
       calls.push({ method, url: target.href, probe: true, headers: init.headers });
       return new Response("{}", { status: health.get(podId) ?? 502 });
     }
-    if (target.origin !== "https://rest.runpod.io") throw new Error(`unexpected host contacted: ${target.origin}`);
-    const path = target.pathname.replace(/^\/v1/, "");
+    if (target.origin !== "https://api.runpod.io" || !target.pathname.startsWith("/v2/")) {
+      throw new Error(`unexpected address contacted: ${target.origin}${target.pathname}`);
+    }
+    const path = target.pathname.slice("/v2".length);
     const body = init.body ? JSON.parse(init.body) : undefined;
     calls.push({ method, path, query: Object.fromEntries(target.searchParams), body, auth: init.headers?.authorization });
-    const key = `${method} ${path}`;
-    const failure = failures.get(key)?.shift();
-    if (failure) {
+    const action = method === "POST" && /^\/pods\/[^/]+\/action$/.test(path) ? body?.action : null;
+    const keys = action ? [`${method} ${path}:${action}`, `${method} ${path}`] : [`${method} ${path}`];
+    for (const key of keys) {
+      const failure = failures.get(key)?.shift();
+      if (!failure) continue;
       if (failure.status === 0) throw new TypeError("fetch failed");
-      return json({ error: failure.message }, failure.status);
+      return problem(failure.status, failure.message);
     }
-    const override = overrides.get(key);
-    if (override) return override({ body, pods, makePod, json });
-    if (method === "GET" && path === "/pods") {
-      const name = target.searchParams.get("name");
-      return json([...pods.values()].filter((pod) => name === null || pod.name === name));
+    for (const key of keys) {
+      const override = overrides.get(key);
+      if (override) return override({ body, pods, makePod, json, problem });
     }
-    if (method === "GET" && path === "/templates") return json([...templates.values()]);
+    if (method === "GET" && path === "/pods") return page([...pods.values()], "pods", target);
+    if (method === "GET" && path === "/templates") return page([...templates.values()], "templates", target);
     const template = /^\/templates\/([^/]+)$/.exec(path);
-    if (method === "GET" && template) return templates.has(template[1]) ? json(templates.get(template[1])) : json({ error: "template not found" }, 404);
-    if (method === "POST" && path === "/pods") return json(makePod({ name: body.name }), 201);
-    const match = /^\/pods\/([^/]+)(?:\/(start|stop))?$/.exec(path);
+    if (method === "GET" && template) return templates.has(template[1]) ? json(templates.get(template[1])) : problem(404, "template not found");
+    if (method === "POST" && path === "/pods") return createPod(body);
+    const match = /^\/pods\/([^/]+)(\/action)?$/.exec(path);
     const pod = match && pods.get(match[1]);
-    if (!pod) return json({ error: "pod not found" }, 404);
-    if (method === "GET") return json(pod);
-    if (method === "POST" && match[2] === "start") {
-      pod.desiredStatus = "RUNNING";
-      pod.lastStartedAt = new Date(time.now).toISOString();
-      return json(null);
+    if (!pod) return problem(404, "pod not found");
+    if (method === "GET" && !match[2]) return json(pod);
+    if (method === "POST" && match[2]) {
+      if (action === "start") {
+        pod.status = "STARTING";
+        pod.startedAt = new Date(time.now).toISOString();
+        return json(pod);
+      }
+      if (action === "stop") {
+        pod.status = "EXITED";
+        return json(pod);
+      }
+      return problem(422, "request body has an error", ["action: value is not one of the allowed values"]);
     }
-    if (method === "POST" && match[2] === "stop") {
-      pod.desiredStatus = "EXITED";
-      return json(null);
-    }
-    if (method === "DELETE") {
+    if (method === "DELETE" && !match[2]) {
       pods.delete(pod.id);
       return new Response(null, { status: 204 });
     }
-    return json({ error: "unexpected" }, 400);
+    return problem(405, "method not allowed");
   }
 
-  return {
+  return Object.assign(fake, {
     fetch,
     pods,
     templates,
     health,
     calls,
+    unavailable,
     makePod,
     json,
+    problem,
     fail(method, path, status, message = "failed", times = 1) {
       const key = `${method} ${path}`;
       if (!failures.has(key)) failures.set(key, []);
@@ -354,7 +412,11 @@ export function fakeRunPod(time = clock()) {
     of(method, path) {
       return calls.filter((call) => call.method === method && call.path === path);
     },
-  };
+    /** Number of `action` requests (start, stop) for the pod. */
+    actions(podId, action) {
+      return calls.filter((call) => call.method === "POST" && call.path === `/pods/${podId}/action` && call.body?.action === action).length;
+    },
+  });
 }
 
 export function textMessage(text, { threadId, userId = USER_ID, chatId = CHAT_ID, replyTo, date } = {}) {

@@ -4,7 +4,7 @@ import { consumeEvents, createSeenSet, normalizeDirectory, sleep } from "../shar
 import { describeError } from "../shared/log.js";
 import { CODE_VERSION } from "../shared/version.js";
 import { escapeHtml, htmlToPlain } from "../telegram/format.js";
-import { RunPodApi, RunPodError, assertPodId, probe, proxyUrl } from "./api.js";
+import { RunPodApi, RunPodError, assertPodId, isGone, isStopped, isUp, probe, proxyUrl } from "./api.js";
 
 const MANAGER_KEY = Symbol.for("opencode-js-plugin/runpod-manager");
 const SEEN_KEY = Symbol.for("opencode-js-plugin/runpod-seen-events");
@@ -325,13 +325,13 @@ export class RunPodManager {
       const record = await this.readRecord(profile);
       const name = this.nameFor(profile);
       const candidates = pods.filter(
-        (pod) => pod?.id && pod.desiredStatus !== "TERMINATED" && (pod.id === record?.podId || pod.name === name),
+        (pod) => pod?.id && !isGone(pod) && (pod.id === record?.podId || pod.name === name),
       );
       const recorded = candidates.find((pod) => pod.id === record?.podId);
       // The recorded pod while it runs; otherwise a running pod before a stopped one.
       const pod =
-        (recorded?.desiredStatus === "RUNNING" ? recorded : null) ??
-        pickPod(candidates.filter((candidate) => candidate.desiredStatus === "RUNNING")) ??
+        (isUp(recorded) ? recorded : null) ??
+        pickPod(candidates.filter(isUp)) ??
         recorded ??
         pickPod(candidates);
       if (pod) {
@@ -339,7 +339,7 @@ export class RunPodManager {
         await this.persist(profile);
       }
       this.discoveredAt.set(profile.name, this.now());
-      this.warnDuplicates(profile, candidates.filter((other) => other !== pod && other.desiredStatus === "RUNNING"));
+      this.warnDuplicates(profile, candidates.filter((other) => other !== pod && isUp(other)));
     }
     this.reconciled = true;
     this.reconcileFailures = 0;
@@ -366,10 +366,10 @@ export class RunPodManager {
    */
   stateFromPod(profile, pod, extra = {}) {
     const now = this.now();
-    const startedAt = extra.startedAt ?? Math.min(Date.parse(pod.lastStartedAt ?? "") || now, now);
+    const startedAt = extra.startedAt ?? Math.min(Date.parse(pod.startedAt ?? "") || now, now);
     return {
       podId: assertPodId(pod.id),
-      status: pod.desiredStatus === "EXITED" ? "stopped" : "starting",
+      status: isStopped(pod) ? "stopped" : "starting",
       url: proxyUrl(pod.id, profile.port),
       costPerHr: podCost(pod),
       gpu: gpuLabel(pod),
@@ -385,6 +385,7 @@ export class RunPodManager {
       busy: new Map(),
       warnedAt: null,
       stopAt: null,
+      errorWarned: false,
       warning: null,
       keepUntil: 0,
       failure: null,
@@ -422,7 +423,7 @@ export class RunPodManager {
     if (current?.adopted) adopted.add(current.podId);
     const name = this.nameFor(profile);
     const pods = (await this.api.listPods()).filter((pod) => {
-      if (!pod?.id || pod.desiredStatus === "TERMINATED" || (pod.name !== name && !known.has(pod.id))) return false;
+      if (!pod?.id || isGone(pod) || (pod.name !== name && !known.has(pod.id))) return false;
       const owner = this.profileNameForPod(pod.id);
       return !owner || owner === profile.name;
     });
@@ -447,7 +448,7 @@ export class RunPodManager {
       if (current && ACTIVE.has(current.status)) return { profile, state: current, already: true };
 
       const own = await this.ownPods(profile);
-      const running = pickPod(own.pods.filter((pod) => pod.desiredStatus === "RUNNING"));
+      const running = pickPod(own.pods.filter(isUp));
       if (running) {
         // Started outside this process (console, another opencode process) or by a lost request.
         const state = this.track(profile, running, { origin, adopted: own.isAdopted(running.id) });
@@ -472,25 +473,31 @@ export class RunPodManager {
       // An error response does not prove the start failed (it may have been lost on the
       // way back), so ask RunPod. Renting a replacement is left to the user either way.
       const after = await this.api.getPod(pod.id).catch(() => undefined);
-      if (after?.desiredStatus !== "RUNNING") {
-        if (after === null || after?.desiredStatus === "TERMINATED") this.pods.delete(profile.name);
+      if (!isUp(after)) {
+        if (after === null || after?.status === "TERMINATED") this.pods.delete(profile.name);
         else this.track(profile, after ?? pod, { adopted });
         await this.persist(profile);
         this.log.warn("RunPod: could not resume the stopped pod", { profile: profile.name, podId: pod.id, error: describeError(error) });
         return { profile, resumeFailed: { podId: pod.id, error: describeError(error) } };
       }
     }
-    const state = this.track(profile, { ...pod, desiredStatus: "RUNNING" }, { origin, adopted, startedAt: this.now() });
+    const state = this.track(profile, { ...pod, status: "STARTING" }, { origin, adopted, startedAt: this.now() });
     await this.persist(profile);
     this.log.info("RunPod: resumed pod", { profile: profile.name, podId: state.podId });
     await this.showProgress(profile, state, true);
     return { profile, state, resumed: true };
   }
 
+  /**
+   * Rents a new pod. Runpod v2 places exactly one GPU type per request, so a profile's
+   * list of GPU types is tried in order; only a definite "can't place this one" (400,
+   * 403) moves on to the next type. Any other failure ends the attempt.
+   */
   async rent(profile, origin) {
     let template = null;
     if (profile.pod.templateId) {
-      // Renting without the template's settings could start a pod that never works.
+      // Runpod applies the template itself, but sending `ports` replaces the template's,
+      // so its ports are needed to keep them. Never rent with a template we can't see.
       try {
         template = await this.api.getTemplate(profile.pod.templateId);
       } catch (error) {
@@ -498,27 +505,41 @@ export class RunPodManager {
       }
       if (!template) throw new UserError(`RunPod has no template ${profile.pod.templateId} (see /pod_templates), so nothing was rented.`);
     }
-    let pod;
-    try {
-      pod = await this.api.createPod(createBody(profile, { template, owner: this.owner }));
-      assertPodId(pod?.id);
-    } catch (error) {
-      // A lost or failed response may still have rented the pod. Look for it, so it is
-      // watched instead of billing unnoticed (and a later retry won't rent a second one).
-      pod = null;
-      if (!isDefiniteRejection(error)) {
-        const own = await this.ownPods(profile).catch(() => null);
-        const name = this.nameFor(profile);
-        pod = pickPod(own?.pods.filter((candidate) => candidate.desiredStatus === "RUNNING" && candidate.name === name) ?? []) ?? null;
+    const choices = gpuChoices(profile);
+    const refused = [];
+    for (const [index, gpuId] of choices.entries()) {
+      let pod;
+      try {
+        pod = await this.api.createPod(createBody(profile, { template, owner: this.owner, gpuId }));
+        assertPodId(pod?.id);
+      } catch (error) {
+        if (isUnplaceable(error) && index < choices.length - 1) {
+          refused.push(`${gpuId}: ${error.detail}`);
+          this.log.info("RunPod: GPU type not available, trying the next one", { profile: profile.name, gpu: gpuId, error: error.detail });
+          continue;
+        }
+        // A lost or failed response may still have rented the pod. Look for it, so it is
+        // watched instead of billing unnoticed (and a later retry won't rent a second one).
+        pod = null;
+        if (!isDefiniteRejection(error)) {
+          const own = await this.ownPods(profile).catch(() => null);
+          const name = this.nameFor(profile);
+          pod = pickPod(own?.pods.filter((candidate) => isUp(candidate) && candidate.name === name) ?? []) ?? null;
+        }
+        if (!pod) {
+          if (refused.length === 0 || !(error instanceof RunPodError)) throw error;
+          const tried = [...refused, `${gpuId}: ${error.detail}`].join("; ");
+          throw new RunPodError(error.status, `no GPU type could be rented (${tried})`, "create pod", { code: error.code });
+        }
+        this.log.warn("RunPod: the rent request failed but the pod exists; watching it", { profile: profile.name, podId: pod.id });
       }
-      if (!pod) throw error;
-      this.log.warn("RunPod: the rent request failed but the pod exists; watching it", { profile: profile.name, podId: pod.id });
+      const state = this.track(profile, pod, { origin, startedAt: this.now() });
+      await this.persist(profile);
+      this.log.info("RunPod: rented pod", { profile: profile.name, podId: state.podId, gpu: gpuId ?? undefined });
+      await this.showProgress(profile, state, true);
+      return { profile, state, created: true };
     }
-    const state = this.track(profile, { ...pod, desiredStatus: "RUNNING" }, { origin, startedAt: this.now() });
-    await this.persist(profile);
-    this.log.info("RunPod: rented pod", { profile: profile.name, podId: state.podId });
-    await this.showProgress(profile, state, true);
-    return { profile, state, created: true };
+    throw new Error("no GPU type to rent"); // unreachable: the config requires at least one
   }
 
   /** Stops the pod (GPU released, disk kept, resumable with the same URL). */
@@ -530,7 +551,7 @@ export class RunPodManager {
       if (!state || state.status === "stopped") {
         // It may run anyway (resumed in the console, another opencode process): ask RunPod.
         const own = await this.ownPods(profile);
-        const running = pickPod(own.pods.filter((pod) => pod.desiredStatus === "RUNNING"));
+        const running = pickPod(own.pods.filter(isUp));
         if (!running) return { profile, state, nothing: true };
         state = this.track(profile, running, { adopted: own.isAdopted(running.id), quiet: true });
       }
@@ -575,7 +596,7 @@ export class RunPodManager {
 
   async terminateOther(podId) {
     const pod = await this.api.getPod(podId);
-    if (!pod || pod.desiredStatus === "TERMINATED") return { gone: true, podId };
+    if (isGone(pod)) return { gone: true, podId };
     await this.api.terminatePod(podId);
     this.log.info("RunPod: terminated pod", { podId });
     return { podId, terminated: true };
@@ -617,7 +638,7 @@ export class RunPodManager {
         throw new UserError(`${profile.name} already has a running pod (${current.podId}). Stop or terminate it first.`);
       }
       const pod = await this.api.getPod(podId);
-      if (!pod || pod.desiredStatus === "TERMINATED") throw new UserError(`Pod ${podId} does not exist (or was terminated).`);
+      if (isGone(pod)) throw new UserError(`Pod ${podId} does not exist (or was terminated).`);
       const namedFor = [...this.profiles.values()].find((other) => other !== profile && pod.name === this.nameFor(other));
       if (namedFor) throw new UserError(`Pod ${podId} is ${namedFor.name}'s pod (named ${this.nameFor(namedFor)}).`);
       const state = this.track(profile, pod, { adopted: true, origin });
@@ -789,7 +810,7 @@ export class RunPodManager {
     this.discoveredAt.set(profile.name, this.now());
     const state = this.pods.get(profile.name);
     const own = await this.ownPods(profile);
-    const running = own.pods.filter((pod) => pod.desiredStatus === "RUNNING" && pod.id !== state?.podId);
+    const running = own.pods.filter((pod) => isUp(pod) && pod.id !== state?.podId);
     if (running.length === 0) return;
     if (!state || !ACTIVE.has(state.status)) {
       const pod = running.find((candidate) => candidate.id === own.record?.podId) ?? pickPod(running);
@@ -830,13 +851,13 @@ export class RunPodManager {
     if (this.now() - state.checkedAt < STOPPED_CHECK_MS) return;
     state.checkedAt = this.now();
     const pod = await this.api.getPod(state.podId);
-    if (!pod || pod.desiredStatus === "TERMINATED") {
+    if (isGone(pod)) {
       this.pods.delete(profile.name);
       await this.persist(profile);
       this.log.info("RunPod: stopped pod no longer exists", { profile: profile.name, podId: state.podId });
       return;
     }
-    if (pod.desiredStatus !== "RUNNING") return;
+    if (!isUp(pod)) return;
     const next = this.track(profile, pod, { adopted: state.adopted, quiet: true });
     await this.persist(profile);
     await this.send(
@@ -893,29 +914,48 @@ export class RunPodManager {
     await this.checkIdle(profile, state);
   }
 
-  /** Detects running pods stopped or deleted outside opencode (console, spot interruption, crash). */
+  /** Detects running pods stopped, deleted or broken outside opencode (console, crash). */
   async refreshRunning(profile, state) {
     state.checkedAt = this.now();
     const pod = await this.api.getPod(state.podId);
-    if (!pod || pod.desiredStatus === "TERMINATED") {
+    if (isGone(pod)) {
       this.pods.delete(profile.name);
       await this.persist(profile);
       await this.closeMessages(profile, state, "⚠️ The pod no longer exists.");
       await this.send(`⚠️ Pod <code>${escapeHtml(state.podId)}</code> of <b>${escapeHtml(profile.name)}</b> no longer exists (terminated outside opencode).`);
       return false;
     }
-    if (pod.desiredStatus === "EXITED") {
+    if (isStopped(pod)) {
       Object.assign(state, { status: "stopped", stoppedAt: this.now(), busy: new Map() });
       await this.persist(profile);
       await this.closeMessages(profile, state, "⏹ The pod was stopped.");
       await this.send(
-        `⏹ The <b>${escapeHtml(profile.name)}</b> pod was stopped outside opencode (console, spot interruption or the container exited).`,
+        `⏹ The <b>${escapeHtml(profile.name)}</b> pod was stopped outside opencode (console, or the container exited).`,
         { buttons: this.telegram() ? [[this.button("▶️ Start again", { action: "start", profile: profile.name })]] : undefined },
       );
       return false;
     }
     state.costPerHr = podCost(pod) ?? state.costPerHr;
     state.gpu = gpuLabel(pod) ?? state.gpu;
+    if (pod.status === "ERROR" && !state.errorWarned) {
+      // Its model server won't answer, so it is stopped like any pod that never gets ready
+      // (or when idle); until then it may be billing.
+      state.errorWarned = true;
+      this.log.warn("RunPod: the pod reports ERROR", { profile: profile.name, podId: state.podId });
+      await this.send(
+        `⚠️ RunPod reports the <b>${escapeHtml(profile.name)}</b> pod <code>${escapeHtml(state.podId)}</code> in ERROR: its container cannot run. It may still be billing ${cost(state)}.`,
+        {
+          buttons: this.telegram()
+            ? [
+                [
+                  this.button("⏹ Stop", { action: "stop", profile: profile.name }),
+                  this.button("🗑 Terminate", { action: "terminate", profile: profile.name }),
+                ],
+              ]
+            : undefined,
+        },
+      );
+    }
     return true;
   }
 
@@ -1176,46 +1216,40 @@ export class RunPodManager {
   }
 }
 
-/** Template settings copied into the request when the profile does not set them. */
-const TEMPLATE_FIELDS = ["imageName", "dockerStartCmd", "dockerEntrypoint", "containerDiskInGb", "volumeInGb", "volumeMountPath", "containerRegistryAuthId"];
+/**
+ * GPU types to try, in order (a profile may list several; Runpod v2 places one type per
+ * pod). [null] for a CPU pod.
+ */
+export function gpuChoices(profile) {
+  const id = profile.pod?.gpu?.id;
+  if (id === undefined) return [null];
+  return Array.isArray(id) ? [...id] : [id];
+}
 
 /**
- * Request body for POST /pods from a profile. With a template, its settings are sent
- * explicitly (profile values win): the API documents defaults for fields such as ports
- * and disk sizes, and how those combine with a template is not documented. The model
- * server's port is always exposed as HTTP (the plugin reaches it through RunPod's HTTP
- * proxy), and env is merged instead of replacing the template's.
+ * Request body for POST /v2/pods from a profile: its `pod` settings, with one GPU type.
+ * Runpod applies a template itself (body fields win, env is merged per key), so only
+ * the ports need care: the model server's port is always exposed as HTTP (the plugin
+ * reaches it through Runpod's HTTP proxy), and since sending `ports` replaces the
+ * template's, those are kept. v2 has no default ports and no default volume.
  */
-export function createBody(profile, { template = null, owner = computerId() } = {}) {
+export function createBody(profile, { template = null, owner = computerId(), gpuId } = {}) {
   const body = structuredClone(profile.pod);
   body.name = podName(profile, owner);
+  if (body.gpu) body.gpu.id = gpuId ?? gpuChoices(profile)[0];
   const fromTemplate = body.templateId && template ? template : null;
-  if (fromTemplate) {
-    for (const key of TEMPLATE_FIELDS) {
-      const value = fromTemplate[key];
-      if (body[key] === undefined && value !== undefined && value !== null && value !== "") body[key] = structuredClone(value);
-    }
-  }
   const port = String(profile.port);
   const others = [...portList(fromTemplate?.ports), ...portList(body.ports)].filter((entry) => entry.split("/")[0] !== port);
   body.ports = [...new Set(others), `${port}/http`];
   const keyEnv = profile.serverApiKey && profile.serverApiKeyEnv ? { [profile.serverApiKeyEnv]: profile.serverApiKey } : {};
-  const env = { ...envObject(fromTemplate?.env), ...(body.env ?? {}), ...keyEnv };
+  const env = { ...(body.env ?? {}), ...keyEnv };
   if (Object.keys(env).length > 0) body.env = env;
+  else delete body.env;
   return body;
 }
 
 function portList(value) {
-  const list = Array.isArray(value) ? value : typeof value === "string" ? value.split(",") : [];
-  return list.map((entry) => String(entry).trim()).filter(Boolean);
-}
-
-/** Template env is an object in the REST API (a list of {key, value} in older APIs). */
-function envObject(value) {
-  if (Array.isArray(value)) {
-    return Object.fromEntries(value.filter((item) => typeof item?.key === "string").map((item) => [item.key, String(item.value ?? "")]));
-  }
-  return value && typeof value === "object" ? { ...value } : {};
+  return (Array.isArray(value) ? value : []).map((entry) => String(entry).trim()).filter(Boolean);
 }
 
 /** A 4xx from RunPod means the request was refused and nothing was rented. */
@@ -1223,22 +1257,33 @@ function isDefiniteRejection(error) {
   return error instanceof RunPodError && error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429;
 }
 
-/** Prefers a running pod, then the most recently started one. */
-function pickPod(pods) {
-  const live = pods.filter((pod) => pod && pod.desiredStatus !== "TERMINATED");
-  const rank = (pod) => (pod.desiredStatus === "RUNNING" ? 1 : 0);
-  return live.sort((a, b) => rank(b) - rank(a) || (Date.parse(b.lastStartedAt ?? "") || 0) - (Date.parse(a.lastStartedAt ?? "") || 0))[0];
+/**
+ * Runpod could not place this GPU type (400) or the account can't use its pool (403):
+ * the next GPU type may work. 402 (no balance), 409 (account limits) and 422 (invalid
+ * request) would fail for every type.
+ */
+function isUnplaceable(error) {
+  return error instanceof RunPodError && (error.status === 400 || error.status === 403);
 }
 
+/** Prefers a running (or starting) pod, then the most recently started one. */
+function pickPod(pods) {
+  const live = pods.filter((pod) => pod && !isGone(pod));
+  const rank = (pod) => (isUp(pod) ? 1 : 0);
+  return live.sort((a, b) => rank(b) - rank(a) || (Date.parse(b.startedAt ?? "") || 0) - (Date.parse(a.startedAt ?? "") || 0))[0];
+}
+
+/** Hourly compute rate in USD (reported for stopped pods too). */
 export function podCost(pod) {
-  const value = Number(pod?.adjustedCostPerHr ?? pod?.costPerHr);
+  const value = Number(pod?.cost);
   return Number.isFinite(value) && value > 0 ? value : null;
 }
 
 export function gpuLabel(pod) {
-  const name = pod?.gpu?.displayName ?? pod?.gpu?.id ?? pod?.machine?.gpuTypeId;
+  if (!pod?.gpu?.id && pod?.cpu?.id) return `CPU ${pod.cpu.vcpuCount ?? "?"} vCPU`;
+  const name = pod?.gpu?.id;
   if (!name) return null;
-  const count = Number(pod?.gpu?.count ?? 1);
+  const count = Number(pod.gpu.count ?? 1);
   return count > 1 ? `${name} ×${count}` : String(name);
 }
 

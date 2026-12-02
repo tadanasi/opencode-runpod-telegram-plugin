@@ -108,7 +108,7 @@ test("errors are kept per section, so one broken feature can be switched off alo
   const config = load(
     JSON.stringify({
       telegram: { bot_token: TOKEN, chat_id: "-1001234567890" },
-      runpod: { api_key: "rpa_TESTKEY0123456789abcdef", profiles: { qwen: { provider_id: "runpod", pod: { imageName: "i" } } } },
+      runpod: { api_key: "rpa_TESTKEY0123456789abcdef", profiles: { qwen: { provider_id: "runpod", pod: { image: "i", gpu: { id: "NVIDIA L40S" } } } } },
     }),
   );
   assert.equal(config.ok, false);

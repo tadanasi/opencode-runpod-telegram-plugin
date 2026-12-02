@@ -176,7 +176,7 @@ What the plugin **does**:
 
 - **Network**: only three kinds of address, all hard-coded:
   - `https://api.telegram.org` (`src/telegram/api.js`)
-  - `https://rest.runpod.io/v1`, the RunPod API (`src/runpod/api.js`)
+  - `https://api.runpod.io/v2`, the RunPod REST API v2 (`src/runpod/api.js`)
   - `https://<podId>-<port>.proxy.runpod.net`, your own pods' model servers, for
     health checks. The pod id is validated before it goes into the host name.
 
@@ -272,6 +272,10 @@ This only works while opencode runs: if you shut opencode down, stop the pod fir
 from the RunPod console / app). RunPod messages are sent even while Telegram
 notifications are paused, because they're about money.
 
+**Pod status** comes from RunPod's actual state: a pod that is provisioning, starting,
+running or in `ERROR` counts as up (it may bill), `EXITED` as stopped. A pod that turns
+`ERROR` is reported once, with stop and terminate buttons; auto-stop still covers it.
+
 **Pod names.** Pods rented from this computer are named
 `opencode-<profile>-<computer id>` (`/pods` shows the id). If you run the plugin on
 two computers, each one only manages its own pods: the other computer's pods are just
@@ -304,8 +308,10 @@ listed under "Other pods", because their idle time can't be seen from here.
   downloaded model, but can fail if its machine's GPU is taken meanwhile; you're then
   asked whether to rent a new pod.
 - A **terminated** pod costs nothing, but the next one downloads the model again.
-- Tip: put the model on a RunPod **network volume** (`networkVolumeId`, with a
-  matching `dataCenterIds`) so even new pods start fast.
+- Tip: put the model on a RunPod **network volume** (`"mounts": { "network": [{ "volumeId": "...", "path": "/workspace" }] }`,
+  with a matching `dataCenterIds`) so even new pods start fast. Without `mounts` (in the
+  profile or the template) a pod has no volume disk at all: RunPod API v2 no longer
+  adds a 20 GB `/workspace` volume by default.
 
 ### Setup
 
@@ -313,14 +319,19 @@ listed under "Other pods", because their idle time can't be seen from here.
 2. Describe the pod to rent. The easiest way is a RunPod **template**: in the console,
    Pods → Templates → New, with your llama.cpp image, start command, env, disk
    sizes, and HTTP port `8000` exposed. `/pod_templates` shows its id. Alternatively,
-   put `imageName`, `dockerStartCmd`, `env` etc. directly in the profile's `pod`
-   settings; they are RunPod's own
-   [create-pod fields](https://docs.runpod.io/api-reference/pods/POST/pods).
-   With a template (your own, an official or a public one), the plugin reads it and
-   sends its image, start command, disk sizes, ports and env explicitly with each new
-   pod (the profile's own `pod` settings win, env is merged, the model port is always
-   exposed as HTTP). RunPod's API documents defaults for some of these fields but not
-   how they combine with a template. If the template can't be read, nothing is rented.
+   put `image`, `cmd` (or `args`), `env`, `disk` etc. directly in the profile's `pod`
+   settings; they are RunPod's own v2
+   [create-pod fields](https://docs.runpod.io/api-reference-v2/pods/create-a-pod).
+   With a template (your own, an official or a public one), RunPod applies it to each
+   new pod: the profile's own `pod` settings win, and `env` is merged per variable.
+   The plugin reads the template only for its ports, because it always sends `ports`
+   (the model port must be exposed as HTTP) and that replaces the template's list; the
+   template's other ports are kept. If the template can't be read, nothing is rented.
+   `gpu.id` takes one GPU type, or a list that is tried in order: RunPod v2 places one
+   type per request, so when a type has no capacity (or your account can't use it)
+   the plugin asks for the next one. Any other refusal ends the attempt, and a request
+   is never repeated. GPU type ids are RunPod's full names, such as `NVIDIA L40S`
+   (see [GPU types](https://docs.runpod.io/references/gpu-types)).
 3. Move the `runpod` provider block from your project's `opencode.json` to the global
    `~/.config/opencode/opencode.jsonc`. It then works in every project, and its
    `apiKey` no longer sits in a project repository. Its `baseURL` becomes a fallback
@@ -337,8 +348,8 @@ listed under "Other pods", because their idle time can't be seen from here.
          "port": 8000,
          "pod": {
            "templateId": "abcd1234",
-           "gpuTypeIds": ["NVIDIA GeForce RTX 4090", "NVIDIA RTX A6000"],
-           "cloudType": "SECURE"
+           "gpu": { "id": ["NVIDIA L40S", "NVIDIA RTX A6000"], "count": 1 },
+           "cloud": "SECURE"
          }
        }
      }
@@ -365,11 +376,31 @@ listed under "Other pods", because their idle time can't be seen from here.
 | `profiles.<name>.health_path` | `"/health"` | readiness check (llama.cpp, vLLM and TGI serve `/health`) |
 | `profiles.<name>.server_api_key` | | model server key, sent with health checks |
 | `profiles.<name>.server_api_key_env` | | also pass `server_api_key` to new pods under this env name (e.g. `LLAMA_API_KEY`) |
-| `profiles.<name>.pod` | required | RunPod create-pod fields: `templateId` or `imageName`, plus `gpuTypeIds`, `gpuCount`, `cloudType`, `containerDiskInGb`, `volumeInGb`, `networkVolumeId`, `dataCenterIds`, `env`, `ports`, `dockerStartCmd`, `interruptible`, … |
+| `profiles.<name>.pod` | required | RunPod API v2 create-pod fields: `templateId` or `image`; exactly one of `gpu` (`id`, `count`, `allowedCudaVersions`, `minCudaVersion`, `minRamPerGpu`, `minVcpuCountPerGpu`) or `cpu` (`id`, `vcpuCount`); and `cloud`, `dataCenterIds`, `disk`, `mounts`, `env`, `ports`, `args`, `cmd`, `entrypoint`, `registry`, `globalNetworking`, `startSsh`, `startJupyter`. `gpu.id` may be a list (tried in order). |
 
 Unknown `pod` fields are **errors**, not warnings: a typo in a money-relevant setting
-(`gpuTypeId` instead of `gpuTypeIds`) would otherwise silently rent something else.
-`locked` is refused, because a locked pod cannot be stopped.
+would otherwise silently rent something else (RunPod v2 would refuse it too, but only
+when you start a pod). `name` is set by the plugin, and `queue` is refused because a
+queued pod would be created later without the plugin watching it.
+
+**Migrating from RunPod API v1.** RunPod retired its v1 REST API (`rest.runpod.io`) on
+2026-11-15; this plugin uses v2. A `pod` section written for v1 is refused with what
+replaced each field. The common ones (all of them in RunPod's
+[migration guide](https://docs.runpod.io/api-reference-v2/migrate-from-v1)):
+
+| v1 | v2 |
+|---|---|
+| `imageName` | `image` |
+| `gpuTypeIds`, `gpuCount` | `gpu: { id, count }` (`id` may be a list) |
+| `cloudType` | `cloud` |
+| `containerDiskInGb` | `disk` |
+| `volumeInGb`, `volumeMountPath` | `mounts: { persistent: { size, path } }` |
+| `networkVolumeId` | `mounts: { network: [{ volumeId, path }] }` |
+| `dockerStartCmd`, `dockerEntrypoint` | `cmd` (list) or `args` (string), `entrypoint` |
+| `containerRegistryAuthId` | `registry` |
+| `allowedCudaVersions`, `minRAMPerGPU`, `minVCPUPerGPU` | `gpu.allowedCudaVersions`, `gpu.minRamPerGpu`, `gpu.minVcpuCountPerGpu` |
+| `countryCodes` | `dataCenterIds` |
+| `interruptible`, `*Priority`, `minDownloadMbps`, `minUploadMbps`, `minDiskBandwidthMBps`, `supportPublicIp` | gone |
 
 An error in the `runpod` section only switches RunPod off: Telegram keeps working and
 tells you what to fix (and the log has it). Likewise a broken `telegram` section
@@ -454,7 +485,7 @@ npm test        # node --test, no dependencies; fakes for opencode, Telegram and
 - `src/runpod`
   - `manager.js`: one per process. Pod lifecycle, readiness, request routing, idle
     auto-stop.
-  - `api.js`: RunPod REST client and pod health check
+  - `api.js`: RunPod REST API v2 client and pod health check
   - `telegram.js`: `/pods` and friends, buttons
 - `src/telegram`
   - `hub.js`: one per process. Events, routing, polling, security checks.

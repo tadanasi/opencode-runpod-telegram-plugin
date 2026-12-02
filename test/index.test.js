@@ -34,7 +34,7 @@ function isolate(fetch = async (url) => assert.fail(`unexpected request to ${url
 const telegramOptions = (overrides = {}) => ({ bot_token: TOKEN, chat_id: CHAT_ID, allowed_user_ids: [1], ...overrides });
 const runpodOptions = (overrides = {}) => ({
   api_key: RUNPOD_KEY,
-  profiles: { qwen: { provider_id: "runpod", pod: { imageName: "ghcr.io/ggml-org/llama.cpp:server-cuda" } } },
+  profiles: { qwen: { provider_id: "runpod", pod: { image: "ghcr.io/ggml-org/llama.cpp:server-cuda", gpu: { id: "NVIDIA GeForce RTX 4090" } } } },
   ...overrides,
 });
 

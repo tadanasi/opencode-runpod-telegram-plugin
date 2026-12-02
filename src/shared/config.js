@@ -12,18 +12,48 @@ const RUNPOD_KEYS = ["enabled", "api_key", "profiles", "default_profile", "idle_
 const PROFILE_KEYS = ["provider_id", "model_id", "port", "base_path", "health_path", "server_api_key", "server_api_key_env", "pod"];
 
 /**
- * Fields of RunPod's create-pod request (POST /pods) a profile may set, passed through
- * verbatim. Left out on purpose: `name` (the plugin names pods opencode-<profile>) and
- * `locked` (a locked pod cannot be stopped, which would defeat auto-stop).
+ * Fields of Runpod's v2 create-pod request (POST /v2/pods) a profile may set, passed
+ * through verbatim, except that `gpu.id` may also be a list (tried in order: v2 takes
+ * one GPU type per pod). Left out on purpose: `name` (the plugin names pods
+ * opencode-<profile>-<computer>) and `queue` (a queued pod would be created later,
+ * unwatched).
  */
 const POD_KEYS = [
-  "allowedCudaVersions", "cloudType", "computeType", "containerDiskInGb", "containerRegistryAuthId",
-  "countryCodes", "cpuFlavorIds", "cpuFlavorPriority", "dataCenterIds", "dataCenterPriority",
-  "dockerEntrypoint", "dockerStartCmd", "env", "globalNetworking", "gpuCount", "gpuTypeIds",
-  "gpuTypePriority", "imageName", "interruptible", "minDiskBandwidthMBps", "minDownloadMbps",
-  "minRAMPerGPU", "minUploadMbps", "minVCPUPerGPU", "networkVolumeId", "ports", "supportPublicIp",
-  "templateId", "vcpuCount", "volumeInGb", "volumeMountPath",
+  "args", "cloud", "cmd", "cpu", "dataCenterIds", "disk", "entrypoint", "env", "globalNetworking",
+  "gpu", "image", "mounts", "ports", "registry", "startJupyter", "startSsh", "templateId",
 ];
+const GPU_KEYS = ["id", "count", "allowedCudaVersions", "minCudaVersion", "minRamPerGpu", "minVcpuCountPerGpu"];
+const CPU_KEYS = ["id", "vcpuCount"];
+
+/** Create-pod fields of the retired v1 API (rest.runpod.io), with what replaced them. */
+const V1_POD_KEYS = {
+  imageName: "image",
+  gpuTypeIds: 'gpu.id (e.g. "gpu": { "id": "NVIDIA L40S" }; a list is tried in order)',
+  gpuCount: "gpu.count",
+  cloudType: "cloud",
+  containerDiskInGb: "disk",
+  volumeInGb: 'mounts.persistent (e.g. "mounts": { "persistent": { "size": 20, "path": "/workspace" } })',
+  volumeMountPath: "mounts.persistent.path, or the path of a mounts.network entry",
+  networkVolumeId: 'mounts.network (e.g. "mounts": { "network": [{ "volumeId": "...", "path": "/workspace" }] })',
+  dockerStartCmd: "cmd (a list) or args (a string)",
+  dockerEntrypoint: "entrypoint",
+  containerRegistryAuthId: "registry",
+  allowedCudaVersions: "gpu.allowedCudaVersions",
+  minRAMPerGPU: "gpu.minRamPerGpu",
+  minVCPUPerGPU: "gpu.minVcpuCountPerGpu",
+  computeType: 'gpu or cpu (set one of them)',
+  cpuFlavorIds: "cpu.id",
+  vcpuCount: "cpu.vcpuCount",
+  countryCodes: "dataCenterIds",
+  gpuTypePriority: null,
+  dataCenterPriority: null,
+  cpuFlavorPriority: null,
+  interruptible: null,
+  minDownloadMbps: null,
+  minUploadMbps: null,
+  minDiskBandwidthMBps: null,
+  supportPublicIp: null,
+};
 
 /**
  * Environment overrides use plugin-specific names on purpose: generic names such as
@@ -217,23 +247,84 @@ function parseProfile(name, raw, errors, warnings) {
 
   const pod = isPlainObject(raw.pod) ? structuredClone(raw.pod) : null;
   if (!pod) {
-    errors.push(`${where}.pod is required: what to rent (templateId or imageName, gpuTypeIds, ...)`);
+    errors.push(`${where}.pod is required: what to rent (templateId or image, and gpu)`);
   } else {
-    // Unknown fields are errors, not warnings: a typo in a money-relevant setting
-    // (gpuTypeId instead of gpuTypeIds) would silently rent something else.
-    for (const key of Object.keys(pod)) {
-      if (POD_KEYS.includes(key)) continue;
-      const why =
-        key === "locked" ? " (a locked pod cannot be stopped, which would defeat auto-stop)" :
-        key === "name" ? " (the plugin names pods opencode-<profile>)" : "";
-      errors.push(`${where}.pod.${key} is not a supported RunPod create-pod field${why}`);
-    }
-    if (!pod.templateId && !pod.imageName) errors.push(`${where}.pod needs templateId or imageName`);
-    if (pod.env !== undefined && (!isPlainObject(pod.env) || Object.values(pod.env).some((v) => typeof v !== "string"))) {
-      errors.push(`${where}.pod.env must map variable names to strings`);
-    }
+    parsePod(pod, `${where}.pod`, errors);
   }
   return { name, providerId, modelId, port, basePath, healthPath, serverApiKey, serverApiKeyEnv, pod: pod ?? {} };
+}
+
+/**
+ * Checks a profile's create-pod settings. Unknown fields are errors, not warnings: a
+ * typo in a money-relevant setting would silently rent something else, and Runpod v2
+ * refuses unknown fields anyway (but only when renting, long after startup).
+ */
+function parsePod(pod, where, errors) {
+  const v1 = Object.keys(pod).filter((key) => Object.hasOwn(V1_POD_KEYS, key));
+  for (const key of v1) {
+    const replacement = V1_POD_KEYS[key];
+    errors.push(`${where}.${key} is a field of Runpod's retired v1 API; ${replacement ? `v2 uses ${replacement}` : "v2 has no such setting, remove it"}`);
+  }
+  for (const key of Object.keys(pod)) {
+    if (POD_KEYS.includes(key) || v1.includes(key)) continue;
+    const why =
+      key === "name" ? " (the plugin names pods opencode-<profile>-<computer>)" :
+      key === "queue" ? " (a queued pod would be created later, without the plugin watching it)" : "";
+    errors.push(`${where}.${key} is not a supported Runpod create-pod field${why}`);
+  }
+
+  if (!isText(pod.templateId) && !isText(pod.image)) errors.push(`${where} needs templateId or image`);
+  if (pod.templateId !== undefined && !isText(pod.templateId)) errors.push(`${where}.templateId must be a template id (see /pod_templates)`);
+  if (pod.image !== undefined && !isText(pod.image)) errors.push(`${where}.image must be a Docker image name`);
+  if (pod.cloud !== undefined && pod.cloud !== "SECURE" && pod.cloud !== "COMMUNITY") errors.push(`${where}.cloud must be "SECURE" or "COMMUNITY"`);
+
+  if ((pod.gpu === undefined) === (pod.cpu === undefined)) {
+    errors.push(`${where} needs exactly one of gpu (e.g. "gpu": { "id": "NVIDIA L40S" }) or cpu`);
+  }
+  if (pod.gpu !== undefined) {
+    if (!isPlainObject(pod.gpu)) {
+      errors.push(`${where}.gpu must be an object such as { "id": "NVIDIA L40S", "count": 1 }`);
+    } else {
+      for (const key of Object.keys(pod.gpu)) {
+        if (!GPU_KEYS.includes(key)) errors.push(`${where}.gpu.${key} is not a supported field (${GPU_KEYS.join(", ")})`);
+      }
+      const ids = Array.isArray(pod.gpu.id) ? pod.gpu.id : [pod.gpu.id];
+      if (ids.length === 0 || !ids.every(isText) || new Set(ids).size !== ids.length) {
+        errors.push(`${where}.gpu.id must be a GPU type id such as "NVIDIA L40S", or a list of different ones to try in order`);
+      }
+      if (pod.gpu.count !== undefined && !(Number.isInteger(pod.gpu.count) && pod.gpu.count >= 1)) {
+        errors.push(`${where}.gpu.count must be a whole number of GPUs`);
+      }
+    }
+  }
+  if (pod.cpu !== undefined) {
+    if (!isPlainObject(pod.cpu)) {
+      errors.push(`${where}.cpu must be an object such as { "id": "cpu3c", "vcpuCount": 4 }`);
+    } else {
+      for (const key of Object.keys(pod.cpu)) {
+        if (!CPU_KEYS.includes(key)) errors.push(`${where}.cpu.${key} is not a supported field (${CPU_KEYS.join(", ")})`);
+      }
+      if (!isText(pod.cpu.id) || !Number.isInteger(pod.cpu.vcpuCount)) errors.push(`${where}.cpu needs id and vcpuCount`);
+    }
+  }
+
+  if (pod.env !== undefined && (!isPlainObject(pod.env) || Object.values(pod.env).some((v) => typeof v !== "string"))) {
+    errors.push(`${where}.env must map variable names to strings`);
+  }
+  if (pod.ports !== undefined && (!Array.isArray(pod.ports) || !pod.ports.every((entry) => /^\d{1,5}\/(http|tcp|udp)$/.test(String(entry))))) {
+    errors.push(`${where}.ports must be a list such as ["22/tcp", "8888/http"]`);
+  }
+  for (const key of ["cmd", "entrypoint", "dataCenterIds"]) {
+    if (pod[key] !== undefined && (!Array.isArray(pod[key]) || !pod[key].every((entry) => typeof entry === "string"))) {
+      errors.push(`${where}.${key} must be a list of strings`);
+    }
+  }
+  if (pod.args !== undefined && typeof pod.args !== "string") errors.push(`${where}.args must be a string (or use cmd, a list)`);
+  if (pod.mounts !== undefined && !isPlainObject(pod.mounts)) errors.push(`${where}.mounts must be an object (persistent, network, global)`);
+}
+
+function isText(value) {
+  return typeof value === "string" && value.trim() !== "";
 }
 
 function parseNumber(value, fallback, min, max, name, errors) {

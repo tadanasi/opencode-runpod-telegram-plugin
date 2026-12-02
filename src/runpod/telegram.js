@@ -1,5 +1,6 @@
 import { describeError } from "../shared/log.js";
 import { escapeHtml, fitLines, truncate } from "../telegram/format.js";
+import { isGone, isUp } from "./api.js";
 import { ACTIVE, UserError, formatCostPerHour, formatDuration, gpuLabel, podCost, probeText, usageText } from "./manager.js";
 
 const POD_ID = /^[a-z0-9]{6,40}$/i;
@@ -115,17 +116,17 @@ async function cmdPods(c, hub, manager) {
   }
 
   const managed = new Set([...manager.pods.values()].map((state) => state.podId));
-  const others = pods.filter((pod) => pod?.id && !managed.has(pod.id) && pod.desiredStatus !== "TERMINATED");
+  const others = pods.filter((pod) => pod?.id && !managed.has(pod.id) && !isGone(pod));
   lines.push(`\n<i>Pods rented from this computer are named opencode-&lt;profile&gt;-${escapeHtml(manager.owner)}.</i>`);
   if (others.length > 0) {
     lines.push("\n<b>Other pods</b> (not managed from here)");
     for (const pod of others) {
       const price = podCost(pod);
       lines.push(
-        `• <code>${escapeHtml(pod.id)}</code> ${escapeHtml(truncate(pod.name ?? "", 40))} · ${escapeHtml(pod.desiredStatus ?? "?")}` +
+        `• <code>${escapeHtml(pod.id)}</code> ${escapeHtml(truncate(pod.name ?? "", 40))} · ${escapeHtml(pod.status ?? "?")}` +
           `${gpuLabel(pod) ? ` · ${escapeHtml(gpuLabel(pod))}` : ""}${price ? ` · $${price.toFixed(2)}/hr` : ""}`,
       );
-      if (pod.desiredStatus === "RUNNING") rows.push([button(hub, `⏹ Stop ${pod.id}`, { action: "stop-pod", podId: pod.id })]);
+      if (isUp(pod)) rows.push([button(hub, `⏹ Stop ${pod.id}`, { action: "stop-pod", podId: pod.id })]);
     }
     lines.push("<i>/pod_use &lt;pod id&gt; [profile] lets a profile manage one of them.</i>");
   }
@@ -231,11 +232,11 @@ async function cmdTemplates(c, manager) {
   } catch (error) {
     return c.reply(failure("list templates", error));
   }
-  const pods = templates.filter((template) => !template.isServerless);
+  const pods = templates.filter((template) => template?.id && template.serverless !== true);
   if (pods.length === 0) return c.reply("No pod templates yet. Save one in the RunPod console (Pods → Templates), then set its id as <code>templateId</code>.");
   const lines = pods.map(
     (template) =>
-      `• <code>${escapeHtml(template.id)}</code> <b>${escapeHtml(truncate(template.name ?? "", 50))}</b>\n    ${escapeHtml(truncate(template.imageName ?? "", 80))}${template.ports?.length ? ` · ports ${escapeHtml(template.ports.join(", "))}` : ""}`,
+      `• <code>${escapeHtml(template.id)}</code> <b>${escapeHtml(truncate(template.name ?? "", 50))}</b>\n    ${escapeHtml(truncate(template.image ?? "", 80))}${template.ports?.length ? ` · ports ${escapeHtml(template.ports.join(", "))}` : ""}`,
   );
   await c.reply(`<b>Your RunPod templates</b>\n${fitLines(lines, 3300)}\n\n<i>Use an id as "templateId" in a profile's "pod" settings.</i>`);
 }

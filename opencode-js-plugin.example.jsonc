@@ -58,15 +58,17 @@
         // HTTP port of the model server inside the pod (llama.cpp: --port 8000).
         "port": 8000,
 
-        // What to rent: RunPod's own create-pod fields (https://docs.runpod.io/api-reference/pods/POST/pods).
+        // What to rent: RunPod API v2 create-pod fields
+        // (https://docs.runpod.io/api-reference-v2/pods/create-a-pod).
         // A template (/pod_templates lists yours) is the easiest way to reuse your image, start command and env.
         "pod": {
           "templateId": "your-template-id",
-          "gpuTypeIds": ["NVIDIA GeForce RTX 4090", "NVIDIA RTX A6000"],
-          "gpuCount": 1,
-          "cloudType": "SECURE",
-          "containerDiskInGb": 60
-          // "networkVolumeId": "...", "dataCenterIds": ["EU-RO-1"]   // keep the model on a network volume
+          // One GPU type, or a list tried in order until one has capacity.
+          "gpu": { "id": ["NVIDIA GeForce RTX 4090", "NVIDIA RTX A6000"], "count": 1 },
+          "cloud": "SECURE",
+          "disk": 60
+          // Keep the model on a network volume (v2 adds no volume disk by default):
+          // "mounts": { "network": [{ "volumeId": "...", "path": "/workspace" }] }, "dataCenterIds": ["EU-RO-1"]
         }
       }
     }

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { loadConfig } from "../src/shared/config.js";
-import { RunPodManager, computerId, createBody } from "../src/runpod/manager.js";
+import { RunPodApi } from "../src/runpod/api.js";
+import { RunPodManager, computerId, createBody, gpuChoices } from "../src/runpod/manager.js";
 import { registerRunPodTelegram } from "../src/runpod/telegram.js";
 import { buttonPress, clock, event, fakeOpencode, fakeRunPod, fakeStorage, fakeTelegram, setup, silentLog, textMessage, waitFor } from "./helpers.js";
 
@@ -24,7 +25,7 @@ function profile(overrides = {}) {
     healthPath: "/health",
     serverApiKey: null,
     serverApiKeyEnv: null,
-    pod: { templateId: "tpl123", gpuTypeIds: ["NVIDIA GeForce RTX 4090"], cloudType: "SECURE" },
+    pod: { templateId: "tpl123", gpu: { id: "NVIDIA GeForce RTX 4090" }, cloud: "SECURE" },
     ...overrides,
   };
 }
@@ -76,37 +77,65 @@ function routeRequest(oc, providerID, baseURL = "https://old-8000.proxy.runpod.n
 }
 
 const logged = (m, pattern) => m.log.entries.filter((entry) => pattern.test(entry.message));
-const stops = (rp, podId) => rp.of("POST", `/pods/${podId}/stop`).length;
+const stops = (rp, podId) => rp.actions(podId, "stop");
 
 // --- config -----------------------------------------------------------------------------
 
+const loadRunpod = (runpod, env = {}) => loadConfig({ options: { runpod }, env: { XDG_CONFIG_HOME: "/x", ...env }, readFile: () => undefined });
+const podErrors = (pod) => loadRunpod({ api_key: API_KEY, profiles: { qwen: { provider_id: "runpod", pod } } }).runpodErrors.join("\n");
+
 test("runpod config: valid profile, env key override, strict pod fields", () => {
-  const load = (runpod, env = {}) => loadConfig({ options: { runpod }, env: { XDG_CONFIG_HOME: "/x", ...env }, readFile: () => undefined });
-  const good = load({
+  const good = loadRunpod({
     api_key: "rpa_fromfile0123456789",
-    profiles: { qwen: { provider_id: "runpod", model_id: "m", pod: { templateId: "t1", gpuTypeIds: ["NVIDIA GeForce RTX 4090"] } } },
+    profiles: { qwen: { provider_id: "runpod", model_id: "m", pod: { templateId: "t1", gpu: { id: ["NVIDIA L40S", "NVIDIA RTX A6000"], count: 1 } } } },
   }, { OPENCODE_RUNPOD_API_KEY: API_KEY });
   assert.equal(good.ok, true, good.errors.join("; "));
   assert.equal(good.runpod.apiKey, API_KEY);
   assert.equal(good.runpod.profiles[0].port, 8000);
   assert.equal(good.runpod.profiles[0].basePath, "/v1");
   assert.equal(good.runpod.idleAction, "stop");
+  assert.equal(podErrors({ image: "i", cpu: { id: "cpu3c", vcpuCount: 4 }, mounts: { network: [{ volumeId: "v", path: "/workspace" }] } }), "");
 
-  const bad = load({
+  const bad = loadRunpod({
     api_key: API_KEY,
     profiles: {
-      a: { provider_id: "runpod", pod: { templateId: "t", gpuTypeId: ["x"] } },
-      b: { provider_id: "runpod", pod: { imageName: "i", locked: true } },
-      c: { provider_id: "other", pod: { gpuCount: 1 } },
+      a: { provider_id: "runpod", pod: { templateId: "t", gpu: { id: "x" }, gpuTypeId: ["x"] } },
+      b: { provider_id: "runpod", pod: { image: "i", gpu: { id: "x" }, queue: {} } },
+      c: { provider_id: "other", pod: { gpu: { id: "x" } } },
     },
   });
   assert.equal(bad.ok, false);
   const errors = bad.runpodErrors.join("\n");
-  assert.match(errors, /pod\.gpuTypeId is not a supported RunPod create-pod field/);
-  assert.match(errors, /pod\.locked .*cannot be stopped/);
-  assert.match(errors, /needs templateId or imageName/);
+  assert.match(errors, /pod\.gpuTypeId is not a supported Runpod create-pod field/);
+  assert.match(errors, /pod\.queue .*created later/);
+  assert.match(errors, /profiles\.c\.pod needs templateId or image/);
   assert.match(errors, /different provider_id values/);
   assert.deepEqual(bad.telegramErrors, []);
+});
+
+test("runpod config: a v1 pod section is refused with what replaced each field", () => {
+  // The profile as it was written for the retired v1 API.
+  const errors = podErrors({ templateId: "dxjr7f8tu7", gpuTypeIds: ["L40S"], cloudType: "SECURE", interruptible: false });
+  assert.match(errors, /pod\.gpuTypeIds is a field of Runpod's retired v1 API; v2 uses gpu\.id/);
+  assert.match(errors, /pod\.cloudType is a field of Runpod's retired v1 API; v2 uses cloud\b/);
+  assert.match(errors, /pod\.interruptible .*v2 has no such setting, remove it/);
+  assert.match(errors, /needs exactly one of gpu .* or cpu/);
+  assert.doesNotMatch(errors, /gpuTypeIds is not a supported/, "reported once, as a v1 field");
+});
+
+test("runpod config: gpu and cpu settings are checked", () => {
+  assert.match(podErrors({ image: "i" }), /needs exactly one of gpu/);
+  assert.match(podErrors({ image: "i", gpu: { id: "g" }, cpu: { id: "c", vcpuCount: 2 } }), /needs exactly one of gpu/);
+  assert.match(podErrors({ image: "i", gpu: { id: "g", cout: 2 } }), /pod\.gpu\.cout is not a supported field/);
+  for (const id of [[], ["a", "a"], [""], 5, undefined]) {
+    assert.match(podErrors({ image: "i", gpu: { id } }), /gpu\.id must be a GPU type id/, JSON.stringify(id));
+  }
+  assert.match(podErrors({ image: "i", gpu: { id: "g", count: 0 } }), /gpu\.count must be a whole number/);
+  assert.match(podErrors({ image: "i", cpu: { id: "c" } }), /cpu needs id and vcpuCount/);
+  assert.match(podErrors({ image: "i", gpu: { id: "g" }, cloud: "secure" }), /cloud must be "SECURE" or "COMMUNITY"/);
+  assert.match(podErrors({ image: "i", gpu: { id: "g" }, ports: "8888/http" }), /ports must be a list/);
+  assert.match(podErrors({ image: "i", gpu: { id: "g" }, cmd: "--port 8000" }), /cmd must be a list of strings/);
+  assert.match(podErrors({ image: "i", gpu: { id: "g" }, name: "x" }), /pod\.name .*names pods/);
 });
 
 test("runpod config: turned off means not validated; the env key alone turns nothing on", () => {
@@ -124,52 +153,50 @@ test("runpod config: turned off means not validated; the env key alone turns not
 // --- create body ---------------------------------------------------------------------------
 
 test("create body: per-computer name, model port always exposed as http, server key passed to the pod", () => {
+  const gpu = { id: "G" };
   const body = createBody(
-    profile({ serverApiKey: "secret-key", serverApiKeyEnv: "LLAMA_API_KEY", pod: { imageName: "llama", env: { MODEL: "x" } } }),
+    profile({ serverApiKey: "secret-key", serverApiKeyEnv: "LLAMA_API_KEY", pod: { image: "llama", gpu, env: { MODEL: "x" } } }),
     { owner: OWNER },
   );
   assert.equal(body.name, OWN);
   assert.deepEqual(body.ports, ["8000/http"]);
   assert.deepEqual(body.env, { MODEL: "x", LLAMA_API_KEY: "secret-key" });
-  const ports = (pod, template) => createBody(profile({ pod }), { template, owner: OWNER }).ports;
+  const ports = (pod, template) => createBody(profile({ pod: { gpu, ...pod } }), { template, owner: OWNER }).ports;
   assert.deepEqual(ports({ templateId: "t" }), ["8000/http"], "sent even when the template has none");
-  assert.equal(createBody(profile({ pod: { templateId: "t" } }), { owner: OWNER }).env, undefined, "no env unless there is some");
-  assert.deepEqual(ports({ imageName: "i", ports: ["22/tcp"] }), ["22/tcp", "8000/http"]);
-  assert.deepEqual(ports({ imageName: "i", ports: ["8000/http"] }), ["8000/http"]);
+  assert.equal("env" in createBody(profile({ pod: { templateId: "t", gpu } }), { owner: OWNER }), false, "no env unless there is some");
+  assert.deepEqual(ports({ image: "i", ports: ["22/tcp"] }), ["22/tcp", "8000/http"]);
+  assert.deepEqual(ports({ image: "i", ports: ["8000/http"] }), ["8000/http"]);
   assert.deepEqual(ports({ templateId: "t" }, { ports: ["8000/tcp", "22/tcp"] }), ["22/tcp", "8000/http"], "tcp would never answer through the proxy");
   assert.match(computerId(), /^[0-9a-f]{8}$/);
   assert.equal(computerId(), computerId(), "stable");
 });
 
-test("create body with a template: its settings are sent explicitly, the profile's win, env and ports merge", () => {
+test("create body with a template: Runpod applies it; only its ports are kept, one GPU type per request", () => {
   const template = {
-    imageName: "ghcr.io/ggml-org/llama.cpp:server-cuda",
-    dockerStartCmd: ["--port", "8000", "-m", "/workspace/model.gguf"],
-    containerDiskInGb: 50,
-    volumeInGb: 0,
-    volumeMountPath: "/workspace",
-    containerRegistryAuthId: "",
+    image: "ghcr.io/ggml-org/llama.cpp:server-cuda",
+    args: "--port 8000 -m /workspace/model.gguf",
+    disk: 50,
     ports: ["8888/http", "22/tcp"],
-    env: { MODEL: "template", HF_TOKEN: "{{ RUNPOD_SECRET_hf }}" },
+    env: { MODEL: "template", HF_TOKEN: "hf_secret" },
   };
-  const body = createBody(
-    profile({ serverApiKey: "k", serverApiKeyEnv: "LLAMA_API_KEY", pod: { templateId: "t", containerDiskInGb: 80, env: { MODEL: "profile" } } }),
-    { template, owner: OWNER },
-  );
-  assert.deepEqual(body, {
+  const pod = { templateId: "t", gpu: { id: ["NVIDIA L40S", "NVIDIA RTX A6000"], count: 1 }, cloud: "SECURE", disk: 80, env: { MODEL: "profile" } };
+  const qwen = profile({ serverApiKey: "k", serverApiKeyEnv: "LLAMA_API_KEY", pod });
+  assert.deepEqual(gpuChoices(qwen), ["NVIDIA L40S", "NVIDIA RTX A6000"]);
+  assert.deepEqual(createBody(qwen, { template, owner: OWNER, gpuId: "NVIDIA RTX A6000" }), {
     templateId: "t",
+    gpu: { id: "NVIDIA RTX A6000", count: 1 },
+    cloud: "SECURE",
+    disk: 80,
+    env: { MODEL: "profile", LLAMA_API_KEY: "k" }, // Runpod merges the template's env per key
     name: OWN,
-    imageName: "ghcr.io/ggml-org/llama.cpp:server-cuda",
-    dockerStartCmd: ["--port", "8000", "-m", "/workspace/model.gguf"],
-    containerDiskInGb: 80,
-    volumeInGb: 0,
-    volumeMountPath: "/workspace",
     ports: ["8888/http", "22/tcp", "8000/http"],
-    env: { MODEL: "profile", HF_TOKEN: "{{ RUNPOD_SECRET_hf }}", LLAMA_API_KEY: "k" },
   });
-  const legacy = createBody(profile({ pod: { templateId: "t" } }), { template: { ports: "8000/http,22/tcp", env: [{ key: "A", value: "1" }] }, owner: OWNER });
-  assert.deepEqual(legacy.ports, ["22/tcp", "8000/http"]);
-  assert.deepEqual(legacy.env, { A: "1" });
+  assert.equal(createBody(qwen, { template, owner: OWNER }).gpu.id, "NVIDIA L40S", "the first type by default");
+  assert.deepEqual(qwen.pod.gpu.id, ["NVIDIA L40S", "NVIDIA RTX A6000"], "the profile is not changed");
+
+  const cpu = profile({ pod: { image: "i", cpu: { id: "cpu3c", vcpuCount: 4 } } });
+  assert.deepEqual(gpuChoices(cpu), [null]);
+  assert.deepEqual(createBody(cpu, { owner: OWNER }), { image: "i", cpu: { id: "cpu3c", vcpuCount: 4 }, name: OWN, ports: ["8000/http"] });
 });
 
 // --- lifecycle ------------------------------------------------------------------------------
@@ -183,17 +210,18 @@ test("start rents a pod, waits for the model server, then routes the provider to
     ["GET /pods", "GET /pods", "GET /templates/tpl123", "POST /pods"],
     "loads pods, looks for the profile's pods, reads the template, then rents",
   );
-  assert.deepEqual(rp.of("GET", "/templates/tpl123")[0].query, { includePublicTemplates: "true", includeRunpodTemplates: "true" });
+  assert.deepEqual(rp.of("GET", "/pods")[0].query, { limit: "1000" });
   const create = rp.of("POST", "/pods")[0];
   assert.equal(create.auth, `Bearer ${API_KEY}`);
   assert.deepEqual(create.body, {
     templateId: "tpl123",
-    gpuTypeIds: ["NVIDIA GeForce RTX 4090"],
-    cloudType: "SECURE",
+    gpu: { id: "NVIDIA GeForce RTX 4090" },
+    cloud: "SECURE",
     name: OWN,
-    imageName: "ghcr.io/ggml-org/llama.cpp:server-cuda",
     ports: ["8000/http"],
   });
+  assert.equal(rp.pods.get(result.state.podId).status, "PROVISIONING", "a new pod is up before it runs");
+  assert.equal(result.state.gpu, "NVIDIA GeForce RTX 4090");
   const podId = result.state.podId;
 
   await m.tick();
@@ -222,7 +250,7 @@ test("stop keeps the pod for later; start resumes the same pod (same URL)", asyn
 
   const resumed = await m.startPod("qwen", {});
   assert.equal(resumed.resumed, true);
-  assert.equal(rp.of("POST", `/pods/${podId}/start`).length, 1);
+  assert.equal(rp.actions(podId, "start"), 1);
   assert.equal(rp.of("POST", "/pods").length, 1, "resumed, not re-rented");
   await detach();
 });
@@ -231,7 +259,7 @@ test("a stopped pod that cannot be resumed is reported; a new one is only rented
   const { m, rp, detach } = await manager();
   const { state } = await m.startPod("qwen", {});
   await m.stopPod("qwen");
-  rp.fail("POST", `/pods/${state.podId}/start`, 400, "There are not enough free GPUs on the host machine");
+  rp.fail("POST", `/pods/${state.podId}/action:start`, 400, "There are not enough free GPUs on the host machine");
   const result = await m.startPod("qwen", {});
   assert.equal(result.resumeFailed.podId, state.podId);
   assert.match(result.resumeFailed.error, /not enough free GPUs/);
@@ -241,7 +269,7 @@ test("a stopped pod that cannot be resumed is reported; a new one is only rented
   const rented = await m.startPod("qwen", {}, { rentNew: true });
   assert.equal(rented.created, true);
   assert.notEqual(rented.state.podId, state.podId);
-  assert.equal(rp.pods.get(state.podId).desiredStatus, "EXITED", "the old pod is left for the user to decide");
+  assert.equal(rp.pods.get(state.podId).status, "EXITED", "the old pod is left for the user to decide");
   await detach();
 });
 
@@ -249,8 +277,8 @@ test("a resume whose answer was lost is checked with RunPod, never turned into a
   const { m, rp, detach } = await manager();
   const { state } = await m.startPod("qwen", {});
   await m.stopPod("qwen");
-  rp.override("POST", `/pods/${state.podId}/start`, ({ pods, json }) => {
-    pods.get(state.podId).desiredStatus = "RUNNING";
+  rp.override("POST", `/pods/${state.podId}/action:start`, ({ pods, json }) => {
+    pods.get(state.podId).status = "RUNNING";
     return json({ error: "gateway timeout" }, 504);
   });
   const result = await m.startPod("qwen", {});
@@ -260,17 +288,25 @@ test("a resume whose answer was lost is checked with RunPod, never turned into a
   await detach();
 });
 
-test("a plain-text success answer counts as success", async () => {
+test("resume and stop go through the pod's action endpoint", async () => {
   const { m, rp, detach } = await manager();
   const { state } = await m.startPod("qwen", {});
   await m.stopPod("qwen");
-  rp.override("POST", `/pods/${state.podId}/start`, ({ pods }) => {
-    pods.get(state.podId).desiredStatus = "RUNNING";
-    return new Response("pod started", { status: 200, headers: { "content-type": "text/plain" } });
-  });
   const lookups = rp.of("GET", `/pods/${state.podId}`).length;
   assert.equal((await m.startPod("qwen", {})).resumed, true);
+  assert.deepEqual(
+    rp.of("POST", `/pods/${state.podId}/action`).map((call) => call.body),
+    [{ action: "stop" }, { action: "start" }],
+  );
   assert.equal(rp.of("GET", `/pods/${state.podId}`).length, lookups, "no error, so nothing to double-check");
+  assert.equal(rp.pods.get(state.podId).status, "STARTING");
+  await detach();
+});
+
+test("Runpod's problem details reach the user, including each validation error", async () => {
+  const { m, rp, detach } = await manager({ config: runpodConfig({}, { pod: { image: "i", gpu: { id: "G" }, bogus: 1 } }) });
+  await assert.rejects(m.startPod("qwen", {}), /create pod failed: 422 request body has an error: additional properties 'bogus' not allowed/);
+  assert.equal(rp.of("POST", "/pods").length, 1);
   await detach();
 });
 
@@ -287,7 +323,7 @@ test("pods deleted or stopped outside opencode are noticed", async () => {
   const time = clock();
   const { m, rp, detach } = await manager({ time });
   const podId = await readyPod(m, rp);
-  rp.pods.get(podId).desiredStatus = "EXITED";
+  rp.pods.get(podId).status = "EXITED";
   time.advance(61_000);
   await m.tick();
   assert.equal(m.pods.get("qwen").status, "stopped");
@@ -303,7 +339,7 @@ test("pods deleted or stopped outside opencode are noticed", async () => {
 test("after a restart the plugin finds its pod again (by name) and watches it quietly", async () => {
   const time = clock();
   const rp = fakeRunPod(time);
-  const pod = rp.makePod({ name: OWN, lastStartedAt: new Date(time.now - 5 * MIN).toISOString() });
+  const pod = rp.makePod({ name: OWN, startedAt: new Date(time.now - 5 * MIN).toISOString() });
   // Newer pods that aren't this computer's must never be picked up.
   rp.makePod({ name: "someone else's pod" });
   rp.makePod({ name: THEIRS });
@@ -359,21 +395,44 @@ test("an adopted pod from before a restart is not replaced while RunPod was unre
 // --- never renting twice, never touching other computers' pods ---------------------------------
 
 test("a running pod of this computer (started by another process) is used instead of renting another", async () => {
-  const { m, rp, detach } = await manager();
-  const pod = rp.makePod({ name: OWN });
-  const result = await m.startPod("qwen", {});
-  assert.equal(result.found, true);
-  assert.equal(result.state.podId, pod.id);
+  for (const status of ["PROVISIONING", "STARTING", "RUNNING", "ERROR"]) {
+    const { m, rp, detach } = await manager();
+    const pod = rp.makePod({ name: OWN, status });
+    const result = await m.startPod("qwen", {});
+    assert.equal(result.found, true, status);
+    assert.equal(result.state.podId, pod.id);
+    assert.equal(rp.of("POST", "/pods").length, 0);
+    await detach();
+  }
+});
+
+test("all pages of the pod list are read (v2 pages, and ignores a name filter)", async () => {
+  const time = clock();
+  const rp = fakeRunPod(time);
+  rp.pageSize = 2;
+  for (let i = 0; i < 4; i++) rp.makePod({ name: `other ${i}`, status: "EXITED" });
+  const pod = rp.makePod({ name: OWN }); // on the third page
+  const { m, detach } = await manager({ time, runpod: rp });
+  assert.equal(m.pods.get("qwen")?.podId, pod.id);
+  assert.deepEqual(
+    rp.of("GET", "/pods").slice(0, 3).map((call) => call.query.cursor ?? null),
+    [null, "c2", "c4"],
+  );
+  assert.equal((await m.startPod("qwen", {})).already, true);
   assert.equal(rp.of("POST", "/pods").length, 0);
   await detach();
 });
 
-test("a stopped pod of this computer is resumed even when the plugin lost track of it", async () => {
-  const { m, rp, detach } = await manager();
-  const pod = rp.makePod({ name: OWN, desiredStatus: "EXITED" });
+test("a stopped pod of this computer is resumed even when the plugin lost track of it (the latest one)", async () => {
+  const time = clock();
+  const { m, rp, detach } = await manager({ time });
+  const at = (minutesAgo) => new Date(time.now - minutesAgo * MIN).toISOString();
+  const older = rp.makePod({ name: OWN, status: "EXITED", startedAt: at(120) });
+  const pod = rp.makePod({ name: OWN, status: "EXITED", startedAt: at(60) });
   const result = await m.startPod("qwen", {});
   assert.equal(result.resumed, true);
   assert.equal(result.state.podId, pod.id);
+  assert.equal(rp.actions(older.id, "start"), 0);
   assert.equal(rp.of("POST", "/pods").length, 0);
   await detach();
 });
@@ -382,10 +441,10 @@ test("pods rented from another computer are never used, stopped or deleted autom
   const time = clock();
   const { m, rp, detach } = await manager({ time, config: runpodConfig({ idleAction: "terminate" }) });
   const theirs = rp.makePod({ name: THEIRS });
-  const stoppedTheirs = rp.makePod({ name: THEIRS, desiredStatus: "EXITED" });
+  const stoppedTheirs = rp.makePod({ name: THEIRS, status: "EXITED" });
   const result = await m.startPod("qwen", {});
   assert.equal(result.created, true, "this computer rents its own pod");
-  assert.equal(rp.of("POST", `/pods/${stoppedTheirs.id}/start`).length, 0);
+  assert.equal(rp.actions(stoppedTheirs.id, "start"), 0);
   rp.health.set(result.state.podId, 200);
   for (let i = 0; i < 12; i++) {
     time.advance(10 * MIN); // discovery runs, and our own pod goes idle and is terminated
@@ -427,6 +486,81 @@ test("a refused rent is reported as is; a failed one is never retried", async ()
   await detach();
 });
 
+test("GPU types are tried in order; only 'can't place this one' moves on to the next", async () => {
+  const gpus = ["NVIDIA L40S", "NVIDIA RTX A6000", "NVIDIA GeForce RTX 4090"];
+  const config = runpodConfig({}, { pod: { templateId: "tpl123", gpu: { id: gpus, count: 1 } } });
+  const tried = (rp) => rp.of("POST", "/pods").map((call) => call.body.gpu.id);
+
+  const first = await manager({ config });
+  first.rp.unavailable.add("NVIDIA L40S");
+  const result = await first.m.startPod("qwen", {});
+  assert.equal(result.created, true);
+  assert.deepEqual(tried(first.rp), ["NVIDIA L40S", "NVIDIA RTX A6000"]);
+  assert.equal(result.state.gpu, "NVIDIA RTX A6000");
+  assert.equal(first.rp.pods.size, 1);
+  await first.detach();
+
+  const none = await manager({ config });
+  for (const gpu of gpus) none.rp.unavailable.add(gpu);
+  await assert.rejects(none.m.startPod("qwen", {}), (error) => {
+    assert.match(error.message, /create pod failed: 400 no GPU type could be rented/);
+    for (const gpu of gpus) assert.match(error.message, new RegExp(`${gpu}: There are no longer any instances available`));
+    return true;
+  });
+  assert.deepEqual(tried(none.rp), gpus);
+  assert.equal(none.m.pods.has("qwen"), false);
+  await none.detach();
+
+  for (const [status, message] of [[402, "insufficient balance"], [409, "usage tier limit"], [500, "internal"]]) {
+    const stop = await manager({ config });
+    stop.rp.fail("POST", "/pods", status, message);
+    await assert.rejects(stop.m.startPod("qwen", {}), new RegExp(`create pod failed: ${status} ${message}`));
+    assert.deepEqual(tried(stop.rp), ["NVIDIA L40S"], `${status}: no other GPU type is tried`);
+    await stop.detach();
+  }
+});
+
+test("a pod in ERROR is reported once, and auto-stop still applies", async () => {
+  const time = clock();
+  const { m, rp, detach } = await manager({ time });
+  const podId = await readyPod(m, rp);
+  rp.pods.get(podId).status = "ERROR";
+  for (let i = 0; i < 3; i++) {
+    time.advance(61_000);
+    await m.tick();
+  }
+  assert.equal(logged(m, /reports the qwen pod .* in ERROR/).length, 1);
+  assert.equal(m.pods.get("qwen").status, "ready", "still watched (and billing)");
+  time.advance(30 * MIN);
+  await m.tick();
+  time.advance(5 * MIN);
+  await m.tick();
+  assert.equal(stops(rp, podId), 1, "idle auto-stop applies");
+  await detach();
+});
+
+test("API client: rate limits are retried after Retry-After for reads, never for renting", async () => {
+  const waits = [];
+  let calls = 0;
+  const fetch = async (url, init) => {
+    calls += 1;
+    if (calls === 1) {
+      return new Response(JSON.stringify({ title: "Too Many Requests", status: 429, detail: "slow down" }), {
+        status: 429,
+        headers: { "content-type": "application/problem+json", "retry-after": "3" },
+      });
+    }
+    return Response.json({ pods: [], pagination: { hasNextPage: false, nextCursor: null } });
+  };
+  const api = new RunPodApi({ apiKey: API_KEY, fetch, sleep: async (ms) => waits.push(ms) });
+  assert.deepEqual(await api.listPods(), []);
+  assert.deepEqual(waits, [3000]);
+
+  calls = 0;
+  await assert.rejects(api.createPod({ name: "x" }), /create pod failed: 429 slow down/);
+  assert.equal(calls, 1);
+});
+
 test("the template is read before renting; if that fails or it doesn't exist, nothing is rented", async () => {
   const { m, rp, detach } = await manager();
   rp.fail("GET", "/templates/tpl123", 500, "boom", 3);
@@ -462,7 +596,7 @@ test("two opencode processes on one computer share the adopted pod and never ren
   assert.equal(rp.of("POST", "/pods").length, 0);
 
   // A newer pod named for this computer shows up (e.g. rented by hand): the recorded pod stays the managed one.
-  const newer = rp.makePod({ name: OWN, lastStartedAt: new Date(time.now + MIN).toISOString() });
+  const newer = rp.makePod({ name: OWN, startedAt: new Date(time.now + MIN).toISOString() });
   await first.detach();
   const restarted = await manager({ time, runpod: rp, opencode: fakeOpencode({ storage }) });
   assert.equal(restarted.m.pods.get("qwen").podId, manual.id);
@@ -590,7 +724,7 @@ test("a failing automatic stop is retried with backoff and reported once", async
   time.advance(26 * MIN);
   await m.tick();
   time.advance(5 * MIN);
-  const heal = rp.override("POST", `/pods/${podId}/stop`, ({ json }) => json({ error: "internal" }, 500));
+  const heal = rp.override("POST", `/pods/${podId}/action:stop`, ({ json }) => json({ error: "internal" }, 500));
   await m.tick();
   assert.equal(stops(rp, podId), 2, "one request and its retry");
   for (let i = 0; i < 5; i++) {
@@ -613,9 +747,9 @@ test("a failing automatic stop is retried with backoff and reported once", async
 function gateStop(rp, podId) {
   let release;
   const gate = new Promise((resolve) => (release = resolve));
-  rp.override("POST", `/pods/${podId}/stop`, async ({ pods, json }) => {
+  rp.override("POST", `/pods/${podId}/action:stop`, async ({ pods, json }) => {
     await gate;
-    pods.get(podId).desiredStatus = "EXITED";
+    pods.get(podId).status = "EXITED";
     return json(null);
   });
   return () => release();
@@ -735,7 +869,7 @@ test("a stopped pod resumed in the RunPod console is watched again", async () =>
   const { m, rp, oc, detach } = await manager({ time });
   const podId = await readyPod(m, rp);
   await m.stopPod("qwen");
-  rp.pods.get(podId).desiredStatus = "RUNNING";
+  rp.pods.get(podId).status = "RUNNING";
   time.advance(4 * MIN);
   await m.tick();
   assert.equal(m.pods.get("qwen").status, "stopped", "checked every 5 minutes");
@@ -769,7 +903,7 @@ test("a pod belongs to one profile only", async () => {
   const { m, rp, detach } = await manager({ config });
   const { state } = await m.startPod("qwen", {});
   await assert.rejects(m.adoptPod(state.podId, "llama"), /already managed by qwen/);
-  const named = rp.makePod({ name: OWN, desiredStatus: "EXITED" });
+  const named = rp.makePod({ name: OWN, status: "EXITED" });
   await assert.rejects(m.adoptPod(named.id, "llama"), /is qwen's pod/);
   assert.equal((await m.startPod("llama", {})).created, true, "llama rents its own pod");
   assert.equal(m.pods.get("qwen").podId, state.podId);
@@ -804,7 +938,7 @@ test("/pod-start in opencode: failures reach opencode, --new rents a fresh pod, 
   await start.execute({ sessionID: "ses_1", prompt: { text: "" } });
   const first = m.pods.get("qwen").podId;
   await m.stopPod("qwen");
-  rp.fail("POST", `/pods/${first}/start`, 400, "not enough free GPUs");
+  rp.fail("POST", `/pods/${first}/action:start`, 400, "not enough free GPUs");
   await assert.rejects(start.execute({ sessionID: "ses_1", prompt: { text: "qwen" } }), /--new/);
   await start.execute({ sessionID: "ses_1", prompt: { text: "qwen --new" } });
   const second = m.pods.get("qwen").podId;
@@ -879,7 +1013,7 @@ test("/pod_start asks before renting a new pod when the stopped one cannot be re
   const t = await withTelegram();
   const { state } = await t.m.startPod("qwen", {});
   await t.m.stopPod("qwen");
-  t.rp.fail("POST", `/pods/${state.podId}/start`, 400, "There are not enough free GPUs on the host machine");
+  t.rp.fail("POST", `/pods/${state.podId}/action:start`, 400, "There are not enough free GPUs on the host machine");
   t.telegram.push(textMessage("/pod_start"));
   const ask = await waitFor(() => t.telegram.of("sendMessage").find((p) => p.text.includes("Could not resume")));
   assert.match(ask.text, /not enough free GPUs/);
