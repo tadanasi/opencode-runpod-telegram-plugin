@@ -84,6 +84,20 @@ test("enabled turns the bridge off; start_paused only mutes notifications", () =
   assert.equal(load(JSON.stringify({ telegram: { ...base, enabled: "maybe" } })).ok, false);
 });
 
+test("decision_timeout_minutes: 10 by default, 0 turns it off, junk is an error", () => {
+  const base = { bot_token: TOKEN, chat_id: "-1001234567890", allowed_user_ids: [1] };
+  const timeout = (value) => load(JSON.stringify({ telegram: { ...base, decision_timeout_minutes: value } }));
+  assert.equal(load(JSON.stringify({ telegram: base })).telegram.decisionTimeoutMinutes, 10);
+  assert.equal(timeout(0).telegram.decisionTimeoutMinutes, 0);
+  assert.equal(timeout(25).telegram.decisionTimeoutMinutes, 25);
+  assert.equal(timeout(25).ok, true);
+  assert.deepEqual(timeout(25).warnings, []);
+  for (const bad of ["soon", -1, 24 * 60 + 1]) {
+    assert.equal(timeout(bad).ok, false, String(bad));
+    assert.match(timeout(bad).telegramErrors.join(), /telegram\.decision_timeout_minutes must be a number between 0 and 1440/);
+  }
+});
+
 test("telegram.enabled = false: the rest of the section is not validated", () => {
   const config = load(JSON.stringify({ telegram: { enabled: false, bot_token: "unfinished" } }));
   assert.equal(config.ok, true, config.errors.join("; "));

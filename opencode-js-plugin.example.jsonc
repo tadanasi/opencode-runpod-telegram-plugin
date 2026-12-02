@@ -18,6 +18,11 @@
     // Remote control from Telegram keeps working while muted.
     "start_paused": false,
 
+    // Minutes a permission request or question waits for your answer (0 = forever).
+    // After that a permission is declined and the agent told to finish without it; for a
+    // question the agent goes with its recommended options and logs them in DECISIONS.md.
+    "decision_timeout_minutes": 10,
+
     // Turn individual notification kinds off.
     "notify": {
       "finished": true,

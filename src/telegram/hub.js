@@ -25,6 +25,7 @@ const PROCESS_HEARTBEAT_MS = 20_000;
 const PROCESS_STALE_MS = 60_000;
 const RUN_ENDED = "✖️ No longer pending: the run ended.";
 const OFFSET_RESUME_MS = 60 * 60_000;
+const DECISION_CHECK_MS = 15_000;
 
 /** Everything else on the event stream (streaming deltas, usage, ...) is dropped before any work. */
 const EVENTS = new Set([
@@ -106,6 +107,7 @@ export class TelegramHub {
     registerBuiltinCommands(this.commands);
 
     this.paused = this.config.startPaused === true;
+    this.decisionTimeoutMs = (Number(this.config.decisionTimeoutMinutes) || 0) * 60_000; // 0 = wait forever
     this.buttons = new Map(); // token -> { kind, payload, expires }
     this.buttonKinds = new Map(); // extra button kinds registered by other features (e.g. RunPod)
     this.errorHints = new Map(); // name -> (sessionID, error) => hint text for failed runs
@@ -210,6 +212,7 @@ export class TelegramHub {
     this.every(5_000, () => this.leaderTick());
     this.every(1_500, () => (this.isLeader ? undefined : this.relay.poll()));
     this.every(PROCESS_HEARTBEAT_MS, () => this.heartbeat());
+    this.every(DECISION_CHECK_MS, () => this.expireDecisions());
     this.every(10 * 60_000, () => this.sweep());
     queueMicrotask(() => this.leaderTick());
   }
@@ -266,6 +269,19 @@ export class TelegramHub {
     }, ms);
     timer.unref?.();
     this.timers.push(timer);
+  }
+
+  /**
+   * The user is away: permission requests and questions left unanswered for
+   * `decision_timeout_minutes` are settled so the agent can go on (see
+   * notify.expirePermissions and QuestionBridge.expire). This also covers requests
+   * that were not posted to Telegram because notifications are paused or turned off.
+   */
+  async expireDecisions() {
+    if (this.stopped) return;
+    // Questions first: one that still waits for its "question" permission is left to that permission's timeout.
+    this.questions.expire();
+    await notify.expirePermissions(this);
   }
 
   sweep() {

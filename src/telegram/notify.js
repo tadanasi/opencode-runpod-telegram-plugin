@@ -73,29 +73,35 @@ export async function sendMarkdown(hub, sessionID, heading, markdown, name) {
 export async function permissionAsked(hub, request) {
   const { id: requestID, sessionID } = request;
   if (typeof requestID !== "string" || typeof sessionID !== "string") return;
-  if (!hub.shouldNotify("permissions")) return;
-  const rendered = await renderPermission(hub, request);
-  const row = Object.entries(DECISIONS).map(([decision, label]) => ({
-    text: label.button,
-    callback_data: hub.button("p", { sessionID, requestID, decision }),
-  }));
   const pending = {
     sessionID,
-    html: rendered.html,
+    action: String(request.action ?? "unknown"),
+    resources: Array.isArray(request.resources) ? request.resources.map(String) : [],
+    html: "",
     messageId: null,
-    buttons: row.map((button) => button.callback_data),
+    buttons: [],
     via: null,
     closed: false,
     status: null,
     createdAt: hub.now(),
   };
+  // Tracked even when it is not posted to Telegram: the decision timeout still applies.
   hub.permissions.set(requestID, pending);
+  if (!hub.shouldNotify("permissions")) return;
+  const rendered = await renderPermission(hub, request);
+  if (pending.closed) return;
+  const row = Object.entries(DECISIONS).map(([decision, label]) => ({
+    text: label.button,
+    callback_data: hub.button("p", { sessionID, requestID, decision }),
+  }));
+  pending.html = rendered.html;
+  pending.buttons = row.map((button) => button.callback_data);
   let message;
   try {
     message = await hub.sendToSession(sessionID, rendered.html, { buttons: [row] });
   } catch (error) {
-    hub.permissions.delete(requestID);
     for (const data of pending.buttons) hub.dropButton(data);
+    pending.buttons = [];
     throw error;
   }
   pending.messageId = message?.message_id ?? null;
@@ -148,10 +154,13 @@ export async function onPermissionButton(hub, entry) {
   const label = DECISIONS[decision];
   const pending = hub.permissions.get(requestID);
   if (!label) return "";
-  if (!pending || pending.closed) return "This request is no longer pending.";
+  if (!pending || pending.closed || pending.via === "timeout") return "This request is no longer pending.";
   pending.via = "telegram";
   const instance = await hub.instanceForSession(sessionID);
-  if (!instance) return "opencode is not available right now.";
+  if (!instance) {
+    pending.via = null;
+    return "opencode is not available right now.";
+  }
   try {
     await instance.ctx.permission.reply({ sessionID, requestID, decision });
   } catch (error) {
@@ -164,12 +173,62 @@ export async function onPermissionButton(hub, entry) {
   return label.toast;
 }
 
-/** `permission.replied`: the request was settled (from Telegram or in opencode). */
+/** `permission.replied`: the request was settled (by this plugin or in opencode). */
 export async function permissionReplied(hub, data) {
   const pending = hub.permissions.get(data?.requestID);
-  if (!pending || pending.via === "telegram") return;
+  if (!pending || pending.via) return;
   const label = DECISIONS[data.reply]?.done ?? `Replied: ${escapeHtml(String(data.reply))}`;
   await closePermission(hub, data.requestID, `${label} <i>(in opencode)</i>`);
+}
+
+/**
+ * Declines permission requests nobody answered within the decision timeout, so an
+ * agent whose user is away does not wait forever, and tells the agent to go on.
+ *
+ * The rejection carries a message on purpose: opencode stops the run after a bare
+ * rejection, but lets the agent continue after one with feedback (core/src/permission.ts:
+ * DeclinedError vs CorrectedError). In opencode 2.0.18 that feedback gets lost on the
+ * way to the model (CorrectedError has no `message`, so the tool's own failure text
+ * is shown), so the same note is also sent to the session as a message. Rejecting
+ * one request also makes opencode cancel the session's other pending requests and
+ * stop its run; the note then starts it again.
+ */
+export async function expirePermissions(hub) {
+  if (!hub.decisionTimeoutMs) return;
+  const minutes = hub.config.decisionTimeoutMinutes;
+  for (const [requestID, pending] of [...hub.permissions]) {
+    if (hub.now() - pending.createdAt < hub.decisionTimeoutMs) continue;
+    const { sessionID } = pending;
+    const instance = await hub.instanceForSession(sessionID);
+    // Closed, or being answered from Telegram right now.
+    if (!instance || pending.closed || pending.via) continue;
+    const cancelled = [...hub.permissions.values()].filter((other) => other.sessionID === sessionID && !other.via);
+    for (const other of cancelled) other.via = "timeout";
+    const what = cancelled.map((other) => [other.action, other.resources.join(", ")].filter(Boolean).join(": ")).join("; ");
+    const note =
+      `[Automatic message] The user is away and did not answer within ${minutes} min, so this was declined: ${truncate(what, 400)}. ` +
+      "Do not wait for the user, do not retry it and do not ask again. " +
+      "Finish as much of the task as you can without it, and say in your final reply what you had to skip.";
+    try {
+      await instance.ctx.permission.reply({ sessionID, requestID, decision: "reject", message: note });
+    } catch (error) {
+      hub.log.warn("automatic permission rejection failed", { requestID, error: describeError(error) });
+      for (const other of cancelled) other.via = null;
+      await closePermission(hub, requestID, "⚠️ No longer pending (answered elsewhere or expired).");
+      continue;
+    }
+    hub.log.info("permission declined automatically: nobody answered in time", { requestID, sessionID });
+    await closeSessionPermissions(
+      hub,
+      sessionID,
+      `⏰ <b>Declined automatically</b>: no answer for ${minutes} min. The agent was told to carry on without it.`,
+    );
+    try {
+      await instance.ctx.session.prompt({ sessionID, text: note });
+    } catch (error) {
+      hub.log.warn("could not tell the agent that the user is away", { sessionID, error: describeError(error) });
+    }
+  }
 }
 
 /**

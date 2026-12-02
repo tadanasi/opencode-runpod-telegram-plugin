@@ -5,6 +5,7 @@ import {
   CHAT_ID,
   USER_ID,
   buttonPress,
+  clock,
   event,
   eventBus,
   fakeOpencode,
@@ -541,6 +542,296 @@ test("start_paused mutes notifications but keeps the bridge running", async () =
   const { hub, detach } = await setup({ config: testConfig({ startPaused: true }) });
   assert.equal(hub.paused, true);
   assert.equal(hub.isLeader, true);
+  await detach();
+});
+
+// --- decision timeout: the user is away ---------------------------------------------------
+
+const MINUTE = 60_000;
+const replies = (oc) => oc.calls.filter(([name]) => name === "permissionReply").map(([, input]) => input);
+const prompts = (oc) => oc.calls.filter(([name]) => name === "prompt").map(([, input]) => input);
+/** Questions still open; a settled one is removed at once, before its tool call returns. */
+const waiting = (hub) => hub.questions.requests.size;
+
+/** The result of a tool call that should be over by now; fails instead of hanging the run when it is not. */
+function returned(result) {
+  let timer;
+  const late = new Promise((_, reject) => (timer = setTimeout(() => reject(new Error("the question tool call did not return")), 2000)));
+  return Promise.race([result, late]).finally(() => clearTimeout(timer));
+}
+
+/** Like opencode: `permission.replied` is published for the settled requests before reply() returns. */
+function publishReplies(oc, requestIDs) {
+  const reply = oc.ctx.permission.reply;
+  oc.ctx.permission.reply = async (input) => {
+    for (const requestID of requestIDs) oc.bus.emit(event("permission.replied", { sessionID: input.sessionID, requestID, reply: input.decision }));
+    await flush();
+    return reply(input);
+  };
+}
+
+function ask(oc, callID, input = QUESTIONS) {
+  const result = oc.tools.get("question").execute(input, { sessionID: "ses_q", id: callID, messageID: "msg_1", agent: "build", signal: new AbortController().signal });
+  oc.bus.emit(formCreated(callID));
+  return result;
+}
+
+test("decision timeout: an unanswered permission is declined and the agent is told to go on", async () => {
+  const time = clock(Date.now());
+  const { telegram, oc, hub, detach } = await setup({ now: time.fn });
+  oc.sessions.set("ses_afk", { id: "ses_afk", title: "Deploy", location: { directory: DIR } });
+  publishReplies(oc, ["per_afk"]);
+  oc.bus.emit(event("permission.asked", { id: "per_afk", sessionID: "ses_afk", action: "shell", resources: ["git push origin main"] }));
+  const prompt = await waitFor(() => telegram.of("sendMessage").find((p) => p.reply_markup));
+
+  time.advance(10 * MINUTE - 1);
+  await hub.expireDecisions();
+  assert.equal(replies(oc).length, 0, "still waiting just before the timeout");
+
+  time.advance(1);
+  await hub.expireDecisions();
+  assert.equal(replies(oc).length, 1);
+  const { message, ...reply } = replies(oc)[0];
+  assert.deepEqual(reply, { sessionID: "ses_afk", requestID: "per_afk", decision: "reject" });
+  // A rejection without a message would stop the run instead of letting the agent go on.
+  assert.match(message, /user is away and did not answer within 10 min/);
+  assert.match(message, /declined: shell: git push origin main\./);
+  assert.match(message, /do not ask again/);
+  assert.deepEqual(prompts(oc), [{ sessionID: "ses_afk", text: message }], "the note also reaches the agent as a message");
+
+  const edited = await waitFor(() => telegram.of("editMessageText").find((p) => p.text.includes("Declined automatically")));
+  assert.match(edited.text, /no answer for 10 min/);
+  assert.equal(edited.reply_markup, undefined, "keyboard removed");
+  telegram.push(buttonPress(prompt.reply_markup.inline_keyboard[0][0].callback_data));
+  await waitFor(() => telegram.of("answerCallbackQuery").find((p) => /expired/.test(p.text ?? "")));
+
+  time.advance(60 * MINUTE);
+  await hub.expireDecisions();
+  assert.equal(replies(oc).length, 1, "declined once");
+  assert.equal(prompts(oc).length, 1);
+  await detach();
+});
+
+test("decision timeout: the session's other pending requests go with the declined one", async () => {
+  const time = clock(Date.now());
+  const { telegram, oc, hub, detach } = await setup({ now: time.fn });
+  publishReplies(oc, ["per_a", "per_c", "per_b"]);
+  oc.bus.emit(event("permission.asked", { id: "per_a", sessionID: "ses_two", action: "shell", resources: ["npm publish"] }));
+  oc.bus.emit(event("permission.asked", { id: "per_c", sessionID: "ses_two", action: "webfetch", resources: [] }));
+  await waitFor(() => telegram.of("sendMessage").filter((p) => p.reply_markup).length === 2);
+  time.advance(4 * MINUTE);
+  oc.bus.emit(event("permission.asked", { id: "per_b", sessionID: "ses_two", action: "edit", resources: ["a.txt", "b.txt"] }));
+  oc.bus.emit(event("permission.asked", { id: "per_else", sessionID: "ses_else", action: "shell", resources: ["ls"] }));
+  await waitFor(() => telegram.of("sendMessage").filter((p) => p.reply_markup).length === 4);
+
+  time.advance(7 * MINUTE); // per_a and per_c waited 11 minutes, the others 7
+  await hub.expireDecisions();
+  // opencode cancels a session's other requests with the first rejection (and stops its run).
+  assert.deepEqual(replies(oc).map((reply) => reply.requestID), ["per_a"]);
+  assert.equal(prompts(oc).length, 1);
+  assert.equal(prompts(oc)[0].sessionID, "ses_two");
+  assert.match(prompts(oc)[0].text, /declined: shell: npm publish; webfetch; edit: a\.txt, b\.txt\./);
+  await waitFor(() => telegram.of("editMessageText").filter((p) => p.text.includes("Declined automatically")).length === 3);
+  assert.ok(!telegram.of("editMessageText").some((p) => p.text.includes("(in opencode)")));
+  assert.deepEqual([...hub.permissions.keys()], ["per_else"], "another session's request keeps waiting");
+  await detach();
+});
+
+test("decision timeout: answered requests are left alone, and 0 turns the timeout off", async () => {
+  const time = clock(Date.now());
+  const answered = await setup({ now: time.fn });
+  answered.oc.bus.emit(event("permission.asked", { id: "per_ok", sessionID: "ses_ok", action: "shell", resources: ["ls"] }));
+  await waitFor(() => answered.telegram.of("sendMessage").find((p) => p.reply_markup));
+  answered.oc.bus.emit(event("permission.replied", { sessionID: "ses_ok", requestID: "per_ok", reply: "once" }));
+  await waitFor(() => answered.telegram.of("editMessageText").find((p) => p.text.includes("Allowed once")));
+  time.advance(11 * MINUTE);
+  await answered.hub.expireDecisions();
+  assert.equal(replies(answered.oc).length, 0);
+  assert.equal(prompts(answered.oc).length, 0);
+  await answered.detach();
+
+  const { oc, ui } = questionSetup();
+  const off = await setup({ opencode: oc, now: time.fn, config: testConfig({ decisionTimeoutMinutes: 0 }) });
+  oc.bus.emit(event("permission.asked", { id: "per_off", sessionID: "ses_off", action: "shell", resources: ["ls"] }));
+  ask(oc, "call_off");
+  await waitFor(() => off.telegram.of("sendMessage").find((p) => p.text.includes("Which database?")));
+  await waitFor(() => off.telegram.of("sendMessage").find((p) => p.text.includes("Permission")));
+  time.advance(24 * 60 * MINUTE);
+  await off.hub.expireDecisions();
+  assert.equal(replies(oc).length, 0);
+  assert.equal(waiting(off.hub), 1, "the question keeps waiting");
+  assert.equal(ui.signal.aborted, false);
+  await off.detach();
+});
+
+test("decision timeout: a request opencode no longer knows is just closed", async () => {
+  const time = clock(Date.now());
+  const { telegram, oc, hub, log, detach } = await setup({ now: time.fn });
+  const reply = oc.ctx.permission.reply;
+  oc.ctx.permission.reply = async (input) => {
+    if (input.requestID === "per_gone") throw new Error("Permission request not found: per_gone");
+    return reply(input);
+  };
+  oc.bus.emit(event("permission.asked", { id: "per_gone", sessionID: "ses_gone", action: "shell", resources: ["ls"] }));
+  await waitFor(() => telegram.of("sendMessage").find((p) => p.reply_markup));
+  time.advance(11 * MINUTE);
+  await hub.expireDecisions();
+  await waitFor(() => telegram.of("editMessageText").find((p) => p.text.includes("No longer pending")));
+  assert.equal(prompts(oc).length, 0, "the agent is not told about a rejection that did not happen");
+  assert.equal(hub.permissions.size, 0);
+  assert.ok(log.entries.some((entry) => /automatic permission rejection failed/.test(entry.message)));
+
+  // The session's other requests are not given up with it.
+  oc.bus.emit(event("permission.asked", { id: "per_gone", sessionID: "ses_gone", action: "shell", resources: ["ls"] }));
+  oc.bus.emit(event("permission.asked", { id: "per_here", sessionID: "ses_gone", action: "shell", resources: ["pwd"] }));
+  await waitFor(() => hub.permissions.size === 2);
+  time.advance(11 * MINUTE);
+  await hub.expireDecisions();
+  assert.deepEqual(replies(oc).map((input) => input.requestID), ["per_here"]);
+  assert.match(prompts(oc)[0].text, /declined: shell: pwd\./);
+  await detach();
+});
+
+test("decision timeout: an unanswered question tells the agent to decide and log it in DECISIONS.md", async () => {
+  const { oc, ui } = questionSetup();
+  const time = clock(Date.now());
+  const { telegram, hub, detach } = await setup({ opencode: oc, now: time.fn });
+  const result = ask(oc, "call_t");
+  await waitFor(() => telegram.of("sendMessage").find((p) => p.text.includes("Which database?")));
+  time.advance(5 * MINUTE);
+  // Another tool call of the same step asks for a permission; the question does not wait for it.
+  oc.bus.emit(event("permission.asked", { id: "per_later", sessionID: "ses_q", action: "shell", resources: ["ls"] }));
+  await waitFor(() => hub.permissions.has("per_later"));
+
+  time.advance(5 * MINUTE - 1);
+  await hub.expireDecisions();
+  assert.equal(waiting(hub), 1, "still waiting just before the timeout");
+
+  time.advance(1);
+  await hub.expireDecisions();
+  assert.equal(replies(oc).length, 0, "the permission request has only waited 5 minutes");
+  const output = await returned(result);
+  assert.deepEqual(output.output, { answers: [[]] });
+  assert.deepEqual(output.metadata, { answers: [[]] });
+  assert.match(output.content, /user is away and did not answer within 10 min/);
+  assert.match(output.content, /do not ask again/);
+  assert.match(output.content, /Unanswered: "Which database\?"\./);
+  assert.match(output.content, /go with the option you recommended/);
+  assert.match(output.content, /Record each of these decisions in DECISIONS\.md/);
+  assert.ok(!output.content.includes("The user answered"));
+  assert.equal(ui.signal.aborted, true, "the opencode form is cancelled");
+  const edited = await waitFor(() => telegram.of("editMessageText").find((p) => p.text.includes("No answer for 10 min")));
+  assert.match(edited.text, /DECISIONS\.md/);
+  assert.equal(edited.reply_markup, undefined, "keyboard removed");
+  assert.equal(hub.questions.requests.size, 0);
+  await detach();
+});
+
+test("decision timeout: every answer restarts the clock, and answers given so far are kept", async () => {
+  const { oc, ui } = questionSetup();
+  const time = clock(Date.now());
+  const { telegram, hub, detach } = await setup({ opencode: oc, now: time.fn });
+  const input = {
+    questions: [
+      ...QUESTIONS.questions,
+      { question: "Which checks?", header: "Checks", multiple: true, options: [{ label: "lint (Recommended)" }, { label: "test" }] },
+    ],
+  };
+  const result = ask(oc, "call_two", input);
+  const first = await waitFor(() => telegram.of("sendMessage").find((p) => p.text.includes("Which database?")));
+  time.advance(9 * MINUTE);
+  telegram.push(textMessage("2", { threadId: first.message_thread_id, date: Math.floor(time.now / 1000) }));
+  const second = await waitFor(() => telegram.of("sendMessage").find((p) => p.text.includes("Which checks?")));
+
+  time.advance(9 * MINUTE);
+  await hub.expireDecisions();
+  assert.equal(waiting(hub), 1, "18 minutes after the form appeared, but only 9 after the answer");
+
+  telegram.push(buttonPress(second.reply_markup.inline_keyboard[0][0].callback_data));
+  await waitFor(() => telegram.of("editMessageReplyMarkup").length === 1);
+  time.advance(9 * MINUTE);
+  await hub.expireDecisions();
+  assert.equal(waiting(hub), 1, "9 minutes after an option was ticked");
+
+  time.advance(MINUTE);
+  await hub.expireDecisions();
+  const output = await returned(result);
+  assert.deepEqual(output.output, { answers: [["Mongo"], []] }, "ticked options are not an answer before Done");
+  assert.match(output.content, /The user answered: "Which database\?"="Mongo"\./);
+  assert.match(output.content, /Unanswered: "Which checks\?"\./);
+  assert.equal(ui.signal.aborted, true);
+  await waitFor(() => telegram.of("editMessageText").find((p) => p.text.includes("Which checks?") && p.text.includes("No answer for 10 min")));
+  await detach();
+});
+
+test("decision timeout: the clock starts when the form appears; before that the question's own permission decides", async () => {
+  const { oc, ui } = questionSetup();
+  const time = clock(Date.now());
+  const { hub, detach } = await setup({ opencode: oc, now: time.fn });
+  // opencode asks for the "question" permission before it creates the form.
+  const result = oc.tools.get("question").execute(QUESTIONS, { sessionID: "ses_q", id: "call_perm", messageID: "msg_1", agent: "build", signal: new AbortController().signal });
+  time.advance(6 * MINUTE);
+  oc.bus.emit(event("permission.asked", { id: "per_q", sessionID: "ses_q", action: "question", resources: ["*"] }));
+  await waitFor(() => hub.permissions.has("per_q"));
+
+  time.advance(6 * MINUTE);
+  await hub.expireDecisions();
+  assert.equal(waiting(hub), 1, "the question is 12 minutes old, but its permission has only waited 6");
+  assert.equal(replies(oc).length, 0);
+
+  oc.bus.emit(event("permission.replied", { sessionID: "ses_q", requestID: "per_q", reply: "once" }));
+  oc.bus.emit(formCreated("call_perm"));
+  await waitFor(() => [...hub.questions.requests.values()][0]?.shown);
+  time.advance(9 * MINUTE);
+  await hub.expireDecisions();
+  assert.equal(waiting(hub), 1, "9 minutes after the form appeared");
+  time.advance(MINUTE);
+  await hub.expireDecisions();
+  assert.match((await returned(result)).content, /user is away/);
+  assert.equal(ui.signal.aborted, true);
+  await detach();
+});
+
+test("decision timeout: a question whose form event was missed still stops waiting", async () => {
+  const { oc } = questionSetup();
+  const time = clock(Date.now());
+  const { telegram, hub, detach } = await setup({ opencode: oc, now: time.fn });
+  const result = oc.tools.get("question").execute(QUESTIONS, { sessionID: "ses_q", id: "call_lost", messageID: "msg_1", agent: "build", signal: new AbortController().signal });
+  time.advance(10 * MINUTE);
+  await hub.expireDecisions();
+  assert.match((await returned(result)).content, /DECISIONS\.md/);
+  assert.equal(telegram.of("sendMessage").length, 0);
+  await detach();
+});
+
+test("decision timeout: applies while Telegram notifications are paused", async () => {
+  const { oc, ui } = questionSetup();
+  const time = clock(Date.now());
+  const { telegram, hub, detach } = await setup({ opencode: oc, now: time.fn, config: testConfig({ startPaused: true }) });
+  oc.bus.emit(event("permission.asked", { id: "per_quiet", sessionID: "ses_quiet", action: "shell", resources: ["ls"] }));
+  const result = ask(oc, "call_quiet");
+  await waitFor(() => hub.permissions.has("per_quiet") && [...hub.questions.requests.values()][0]?.shown);
+
+  time.advance(10 * MINUTE);
+  await hub.expireDecisions();
+  assert.deepEqual(replies(oc).map((reply) => [reply.requestID, reply.decision]), [["per_quiet", "reject"]]);
+  assert.equal(prompts(oc).length, 1);
+  assert.match((await returned(result)).content, /DECISIONS\.md/);
+  assert.equal(ui.signal.aborted, true);
+  assert.equal(telegram.of("sendMessage").length, 0, "nothing was posted while paused");
+  assert.equal(telegram.of("editMessageText").length, 0);
+  await detach();
+});
+
+test("decision timeout: checked by a timer while the bridge runs", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const time = clock(Date.now());
+  const { oc, hub, detach } = await setup({ now: time.fn });
+  oc.bus.emit(event("permission.asked", { id: "per_tick", sessionID: "ses_tick", action: "shell", resources: ["ls"] }));
+  await waitFor(() => hub.permissions.has("per_tick"));
+  time.advance(10 * MINUTE);
+  t.mock.timers.tick(15_000);
+  await waitFor(() => replies(oc).length === 1);
   await detach();
 });
 

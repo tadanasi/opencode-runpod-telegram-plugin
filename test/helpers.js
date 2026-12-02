@@ -408,6 +408,7 @@ export function testConfig(overrides = {}) {
       chatId: CHAT_ID,
       allowedUserIds: [String(USER_ID)],
       enabled: true,
+      decisionTimeoutMinutes: 10,
       notify: { finished: true, errors: true, permissions: true, questions: true },
       ...overrides,
     },
@@ -415,11 +416,12 @@ export function testConfig(overrides = {}) {
 }
 
 /** Creates a hub wired to fakes and attaches one fake opencode instance. */
-export async function setup({ pid = 4242, leader = true, telegram = fakeTelegram(), opencode, config, isPidAlive } = {}) {
+export async function setup({ pid = 4242, leader = true, telegram = fakeTelegram(), opencode, config, isPidAlive, now } = {}) {
   const log = silentLog();
   const oc = opencode ?? fakeOpencode();
   const hub = new TelegramHub(config ?? testConfig(), log, {
     pid,
+    now,
     fetch: telegram.fetch,
     sleep: (ms, signal) => new Promise((resolve) => {
       const timer = setTimeout(resolve, Math.min(ms, 5));

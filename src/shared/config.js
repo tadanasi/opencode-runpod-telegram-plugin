@@ -5,7 +5,7 @@ import path from "node:path";
 export const PLUGIN_ID = "opencode-js-plugin";
 
 const LOG_LEVELS = ["debug", "info", "warn", "error"];
-const TELEGRAM_KEYS = ["bot_token", "chat_id", "allowed_user_ids", "enabled", "start_paused", "notify"];
+const TELEGRAM_KEYS = ["bot_token", "chat_id", "allowed_user_ids", "enabled", "start_paused", "notify", "decision_timeout_minutes"];
 const NOTIFY_KEYS = ["finished", "errors", "permissions", "questions"];
 
 const RUNPOD_KEYS = ["enabled", "api_key", "profiles", "default_profile", "idle_stop_minutes", "idle_action", "ready_timeout_minutes"];
@@ -280,6 +280,9 @@ function parseTelegram(raw, errors, warnings) {
   const startPaused = parseBoolean(raw.start_paused, false);
   if (startPaused === null) errors.push("telegram.start_paused must be true or false");
 
+  // How long a permission request or question may stay unanswered before the agent goes on alone.
+  const decisionTimeoutMinutes = parseNumber(raw.decision_timeout_minutes, 10, 0, 24 * 60, "telegram.decision_timeout_minutes", errors);
+
   const notify = Object.fromEntries(NOTIFY_KEYS.map((key) => [key, true]));
   if (raw.notify !== undefined) {
     if (!isPlainObject(raw.notify)) {
@@ -303,6 +306,7 @@ function parseTelegram(raw, errors, warnings) {
     allowedUserIds: allowedUserIds ?? [],
     enabled: enabled ?? true,
     startPaused: startPaused ?? false,
+    decisionTimeoutMinutes,
     notify,
   };
 }

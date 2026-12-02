@@ -49,6 +49,37 @@ their parent's topic.
 | `/review …` or any other opencode command | Runs that opencode command in the topic's session |
 | Voice message | Placeholder text (Telegram gives bots no transcription) |
 
+### When you don't answer
+
+A permission request or question that gets no answer for `decision_timeout_minutes`
+(default 10) stops waiting, so an agent isn't stuck until you're back:
+
+- **Permission request**: declined. The agent is told that you're away, not to retry
+  or ask again, and to finish what it can without it. Nothing is ever approved
+  automatically.
+- **Question**: the agent is told to go with the options it recommended, and to write
+  each of those decisions (question, options, choice, reason) to `DECISIONS.md` in the
+  project root, for you to read later. Answers you already gave are kept.
+
+The Telegram message is edited to say what happened; an edit doesn't ping you.
+Answering before the timeout, in Telegram or in opencode, works as usual, and each
+answer to a multi-part question restarts the clock. The timeout also applies while
+notifications are paused or turned off. `0` means wait forever.
+
+Good to know:
+
+- The note reaches the agent as a message in the session, marked
+  `[Automatic message]`. opencode 2.0.18 accepts a reason with a rejection but doesn't
+  pass it on to the model.
+- If several permission requests of one session are waiting, opencode cancels the
+  others together with the declined one and stops the run. The note then starts the
+  session again.
+- Writing `DECISIONS.md` is an ordinary file edit. If your permission rules ask before
+  edits, that request waits for the timeout too and is then declined; the agent lists
+  its decisions in its final reply instead.
+- Each new request waits the full timeout again. An agent that keeps asking is slowed
+  down, not stopped.
+
 ### Commands
 
 | Command | |
@@ -129,6 +160,7 @@ env > options > file.
 | `telegram.enabled` | `OPENCODE_TELEGRAM_ENABLED` | `false` is a **kill switch**: no polling, no notifications, no remote control |
 | `telegram.start_paused` | `OPENCODE_TELEGRAM_START_PAUSED` | `true` mutes notifications until `/telegram-resume`; remote control still works |
 | `telegram.notify.{finished,errors,permissions,questions}` | | turn individual notification kinds off |
+| `telegram.decision_timeout_minutes` | | minutes a permission request or question waits for you, default `10`; then see [When you don't answer](#when-you-dont-answer). `0` = wait forever |
 | `log_level` | `OPENCODE_JS_PLUGIN_LOG_LEVEL` | `debug` \| `info` (default) \| `warn` \| `error` |
 | `data_dir` | `OPENCODE_JS_PLUGIN_DATA_DIR` | default `~/.local/share/opencode-js-plugin` |
 | | `OPENCODE_JS_PLUGIN_CONFIG` | use a different config file path |
@@ -162,6 +194,9 @@ What the plugin **does**:
 - **Questions**: a question is mirrored to Telegram only after opencode created its own
   form, matched by session, message and tool call. That means the `question`
   permission has already passed, so answering from Telegram can't skip it.
+- **Acting on its own**: after `decision_timeout_minutes` without an answer the plugin
+  declines a permission request, or closes a question as unanswered, and tells the
+  agent so. It never approves a request or picks an answer by itself.
 - **Scope**: only sessions of projects where the plugin is loaded are forwarded.
   opencode delivers every project's events to every plugin, so a plugin enabled for
   one project must not leak the others.

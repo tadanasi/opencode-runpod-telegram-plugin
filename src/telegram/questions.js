@@ -1,6 +1,9 @@
 import { describeError } from "../shared/log.js";
 import { escapeHtml, fitLines, truncate } from "./format.js";
 
+/** Where the agent logs the choices it made by itself while the user was away. */
+const DECISIONS_FILE = "DECISIONS.md";
+
 /**
  * Lets questions asked by the agent (opencode's built-in `question` tool) be answered
  * from Telegram as well as from the opencode UI, whichever happens first.
@@ -14,6 +17,9 @@ import { escapeHtml, fitLines, truncate } from "./format.js";
  * The Telegram copy is only posted after opencode publishes `form.created` for this
  * tool call, i.e. after the "question" permission check passed, so answering from
  * Telegram can never skip that permission.
+ *
+ * A question nobody answers within the decision timeout is closed the same way, with
+ * a result that tells the agent to decide by itself and write its choices down.
  */
 export class QuestionBridge {
   constructor(hub) {
@@ -53,6 +59,7 @@ export class QuestionBridge {
       }
       ui.catch(() => {}); // rejected by the abort below, which is expected
       controller.abort(); // opencode cancels its form when the tool call is interrupted
+      if (request.timedOut) return timeoutResult(questions, winner.answers, this.hub.config.decisionTimeoutMinutes);
       return toolResult(questions, winner.answers);
     } catch (error) {
       this.finish(request, controller.signal.aborted ? "✖️ Cancelled." : "✖️ Dismissed in opencode.");
@@ -64,7 +71,9 @@ export class QuestionBridge {
 
   start(context, questions) {
     const hub = this.hub;
-    if (hub.stopped || hub.paused || !hub.config.notify.questions) return null;
+    // Without the Telegram copy (notifications paused or off) only the decision timeout applies.
+    const mirror = !hub.paused && Boolean(hub.config.notify.questions);
+    if (hub.stopped || (!mirror && !hub.decisionTimeoutMs)) return null;
     let resolve;
     const request = {
       id: hub.randomToken(),
@@ -75,13 +84,16 @@ export class QuestionBridge {
       index: 0,
       answers: [],
       selected: new Set(),
+      mirror,
       shown: false,
       messageId: null,
       html: "",
       buttons: [],
       done: false,
+      timedOut: false,
       finalStatus: null,
       createdAt: hub.now(),
+      waitingSince: hub.now(), // restarts when the form appears and with every answer
       promise: new Promise((r) => (resolve = r)),
     };
     request.resolve = resolve;
@@ -102,6 +114,8 @@ export class QuestionBridge {
       if (request.callID !== tool.id || request.sessionID !== form.sessionID) continue;
       if (request.messageID && tool.messageID && request.messageID !== tool.messageID) continue;
       request.shown = true;
+      request.waitingSince = this.hub.now();
+      if (!request.mirror) return;
       this.show(request).catch((error) => {
         this.hub.log.error("could not post question to Telegram", { error: describeError(error) });
       });
@@ -175,6 +189,7 @@ export class QuestionBridge {
     const { requestID, index, action, option } = entry.payload;
     const request = this.requests.get(requestID);
     if (!request || request.done || request.index !== index) return "This question is no longer active.";
+    request.waitingSince = this.hub.now();
     const question = request.questions[index];
     if (action === "pick") {
       const picked = question.options[option];
@@ -224,6 +239,7 @@ export class QuestionBridge {
 
   async answer(request, values) {
     if (request.done) return;
+    request.waitingSince = this.hub.now();
     request.answers[request.index] = values;
     await this.closeMessage(request, `✅ ${escapeHtml(truncate(values.join(", "), 300))}`);
     request.index += 1;
@@ -267,6 +283,27 @@ export class QuestionBridge {
 
   cancelAll(status) {
     for (const request of [...this.requests.values()]) this.finish(request, status);
+  }
+
+  /**
+   * The user is away: questions left unanswered for the decision timeout stop waiting.
+   * Answers already given are kept; the agent decides the rest (see timeoutResult).
+   */
+  expire() {
+    const hub = this.hub;
+    if (!hub.decisionTimeoutMs) return;
+    for (const request of [...this.requests.values()]) {
+      if (request.done || hub.now() - request.waitingSince < hub.decisionTimeoutMs) continue;
+      // No form yet: opencode is still asking for the "question" permission, which has its own timeout.
+      if (!request.shown && [...hub.permissions.values()].some((pending) => pending.sessionID === request.sessionID)) continue;
+      request.timedOut = true;
+      this.finish(
+        request,
+        `⏰ <b>No answer for ${hub.config.decisionTimeoutMinutes} min.</b> The agent was told to go with its recommended options and note them in ${DECISIONS_FILE}.`,
+      );
+      hub.log.info("question closed automatically: nobody answered in time", { sessionID: request.sessionID });
+      request.resolve(request.answers);
+    }
   }
 }
 
@@ -319,4 +356,25 @@ export function toolResult(questions, answers) {
     content: `User has answered your questions: ${formatted}. You can now continue with the user's answers in mind.`,
     metadata: { answers: normalized },
   };
+}
+
+/**
+ * Result for questions the user never answered: instead of a dismissal, which stops
+ * the run, the agent is told to decide by itself and to log what it decided.
+ */
+export function timeoutResult(questions, answers, minutes) {
+  const normalized = questions.map((_, i) => (Array.isArray(answers[i]) ? answers[i].map(String) : []));
+  const quote = (i) => `"${questions[i].question}"`;
+  const answered = normalized.flatMap((answer, i) => (answer.length ? [`${quote(i)}="${answer.join(", ")}"`] : []));
+  const open = normalized.flatMap((answer, i) => (answer.length ? [] : [quote(i)]));
+  const content = [
+    `The user is away and did not answer within ${minutes} min. Do not wait for them and do not ask again.`,
+    answered.length > 0 ? `The user answered: ${answered.join(", ")}.` : "",
+    open.length > 0 ? `Unanswered: ${open.join(", ")}.` : "",
+    "For each unanswered question go with the option you recommended (use your best judgement where you recommended none) and continue with the task.",
+    `Record each of these decisions in ${DECISIONS_FILE} in the project's root directory (create the file, or append to it): ` +
+      "the question, the options, what you chose and why, so the user can review them later. " +
+      "If you cannot write that file, list the decisions in your final reply instead.",
+  ];
+  return { output: { answers: normalized }, content: content.filter(Boolean).join("\n"), metadata: { answers: normalized } };
 }
